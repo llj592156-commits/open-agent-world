@@ -1,0 +1,9 @@
+{
+  "name": "oaw-news-workbench",
+  "version": "0.5.6",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node scripts/build-frontend.mjs", "typecheck": "node scripts/typecheck.mjs" },
+  "devDependencies": { "@oaw/plugin-api": "file:../../frontend/pack-sdk", "typescript": "^5.7.2", "@types/react": "^18.3.0" },
+  "peerDependencies": { "react": "^18.3.1", "react-dom": "^18.3.1" }
+}

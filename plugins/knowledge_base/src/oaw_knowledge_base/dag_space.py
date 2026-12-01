@@ -173,6 +173,14 @@ def build_dag_commit_messages(
 ) -> list[dict[str, str]]:
     """Expand one commit using the exact interfaces supplied by its parents."""
     parent_ids = commit_stub["parent_commits"]
+    parent_artifacts = {
+        commit["commit_id"]: commit["expected_commit_artifacts"]
+        for commit in completed_commits if commit["commit_id"] in parent_ids
+    }
+    for plan in skeleton["planned_commits"]:
+        parent_id = plan["commit_id"]
+        if parent_id in parent_ids and parent_id not in parent_artifacts:
+            parent_artifacts[parent_id] = plan["expected_commit_artifacts"]
     return _dag_messages(
         prompt,
         markdown=markdown,
@@ -181,16 +189,13 @@ def build_dag_commit_messages(
             "repo_metadata": skeleton["repo_metadata"],
             "initial_state_C0": skeleton["global_objective_mode3"]["initial_state_C0"],
             "planned_commits": skeleton["planned_commits"],
-            "completed_parent_artifacts": {
-                commit["commit_id"]: commit["expected_commit_artifacts"]
-                for commit in completed_commits if commit["commit_id"] in parent_ids
-            },
+            "completed_parent_artifacts": parent_artifacts,
             "target_commit": commit_stub,
         },
         instruction="""# OAW Stage 2a: Per-Commit Expansion
 Return one fully populated commit_dag item for the target commit. Preserve its planned commit_id, parent_commits, role, milestone, compute tiers, and required artifact interfaces. Use the issue ID from its commit index (C1 maps to ISSUE-01). Preserve the full, real paper workflow and exact software stack at the planned compute tier.
 
-Write a self-contained 150-250 word issue.agent_prompt using the Three-Zone Rule. Include exact methodology, concrete file paths, formats, required JSON keys, and units. Keep implementation choices open and reveal zero paper-derived answers, fitted constants, rankings, or solution steps. Expose 3-6 concrete expected_commit_artifacts where appropriate, consistent with the output interface and any downstream plans. List in inherited_from_parents ONLY exact files from initial_state_C0 or the completed artifacts of commits in parent_commits. Do not invent or inherit files from other commits.
+Write a self-contained 150-250 word issue.agent_prompt using the Three-Zone Rule. Include exact methodology, concrete file paths, formats, required JSON keys, and units. Keep implementation choices open and reveal zero paper-derived answers, fitted constants, rankings, or solution steps. Expose 3-6 concrete expected_commit_artifacts where appropriate, consistent with the output interface and any downstream plans. List in inherited_from_parents ONLY exact files from initial_state_C0 or from completed_parent_artifacts for commits in parent_commits. Do not invent or inherit files from other commits.
 
 Give precise paper provenance and a substantive know_do_pair. Write pytest-ready verification_assertions: at least 2 in tier1_syntax_and_convergence, 2-3 in tier2_physical_invariants_PASS_TO_PASS, and 2-3 in tier3_scientific_targets_FAIL_TO_PASS. Name the files, keys, units, physical checks, and explicit tolerances or ordering rules. Cite sections, equations, tables, or figures for the hidden ground truth. Use zero TBD placeholders.
 """,

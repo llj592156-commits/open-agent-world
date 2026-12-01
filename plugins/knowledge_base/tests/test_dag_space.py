@@ -204,7 +204,7 @@ def test_parse_dag_stage1_rejects_invalid_structure(dag_example, invalid_blocks)
         parse_dag_stage1({**skeleton, **invalid_blocks})
 
 
-def test_build_dag_commit_messages_uses_item_schema_and_only_completed_parent_artifacts(dag_example):
+def test_build_dag_commit_messages_uses_item_schema_and_completed_parent_artifacts(dag_example):
     skeleton, commits, _ = dag_example
     space = dag_space()
     stub = skeleton["planned_commits"][-1]
@@ -225,6 +225,26 @@ def test_build_dag_commit_messages_uses_item_schema_and_only_completed_parent_ar
         "completed_parent_artifacts": {"C2": completed[1]["expected_commit_artifacts"],
                                        "C3": completed[2]["expected_commit_artifacts"]},
         "target_commit": stub,
+    }
+
+
+@pytest.mark.parametrize("with_completed_parent", [False, True])
+def test_build_dag_commit_messages_falls_back_to_planned_parent_artifacts(dag_example, with_completed_parent):
+    skeleton, commits, _ = dag_example
+    stub = skeleton["planned_commits"][-1]
+    actual_artifacts = ["results/silicon/OUTCAR"]
+    completed = [{**commits[2], "expected_commit_artifacts": actual_artifacts}] if with_completed_parent else []
+
+    _, user = build_dag_commit_messages(
+        {"space": dag_space()}, markdown="VASP relaxation methods", skeleton=skeleton,
+        commit_stub=stub, completed_commits=completed,
+    )
+
+    context_text, _ = user["content"].split("\n\nOriginal paper Markdown (source evidence only):\n")
+    context = json.loads(context_text.removeprefix("DAG context:\n"))
+    assert context["completed_parent_artifacts"] == {
+        "C2": ["src/lattice_fit.py"],
+        "C3": actual_artifacts if with_completed_parent else ["results/OUTCAR"],
     }
 
 

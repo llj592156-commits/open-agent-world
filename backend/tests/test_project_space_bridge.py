@@ -183,24 +183,26 @@ def dag_transport(monkeypatch, transport):
     monkeypatch.setattr(bridge, "_builders", builders)
     light = "T0_CPU_SECONDS"
     plans = [
-        {"commit_id": f"C{i}", "parent_commits": [f"C{i - 1}"]}
-        for i in range(1, 5)
+        {"commit_id": f"C{i}", "parent_commits": [f"C{i - 1}"],
+         "expected_commit_artifacts": [f"results/C{i}.json"]}
+        for i in range(1, 7)
     ]
     debug_plans = [
-        {"branch_name": "debug/wrapping", "branched_from_commit": "C2"},
+        {"branch_name": "debug/wrapping", "branched_from_commit": plans[-1]["commit_id"]},
         {"branch_name": "debug/cell-scale", "branched_from_commit": "C1"},
     ]
     blueprint = {
         "repo_metadata": {"repo_id": "relaxation"},
         "global_objective_mode3": {"initial_state_C0": {"files": ["docs/problem_statement.md"]}},
-        "multi_horizon_eval_config": {"mode1_atomic_issues": {"full_commit_list": ["C1", "C2", "C3", "C4"]}},
+        "multi_horizon_eval_config": {
+            "mode1_atomic_issues": {"full_commit_list": [plan["commit_id"] for plan in plans]},
+        },
         "software_engineering_translation_guide": "Each commit extends a verified snapshot.",
         "planned_commits": plans, "planned_debug_cases": debug_plans,
     }
     commits = [
         {**plan, "issue": {"title": f"Issue {plan['commit_id']}"}, "difficulty_and_compute": {},
-         "verification_assertions": {}, "expected_commit_artifacts": [f"results/{plan['commit_id']}.json"],
-         "base_commit_snapshot": {}}
+         "verification_assertions": {}, "base_commit_snapshot": {}}
         for plan in plans
     ]
     debug_cases = [
@@ -239,35 +241,35 @@ def dag_transport(monkeypatch, transport):
     return run, blueprint, commits, debug_cases, actions, progress
 
 
+def _dag_context(messages):
+    context, _ = messages[1]["content"].split("\n\nOriginal paper Markdown (source evidence only):\n", 1)
+    return json.loads(context.removeprefix("DAG context:\n"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_commit", [False, True], ids=["first-attempt", "transient-502"])
 async def test_dag_projection_streams_each_stage_and_saves_full_dag(monkeypatch, dag_transport, retry_commit):
     run, blueprint, commits, debug_cases, actions, progress = dag_transport
-    stages = [
-        ("Stage 1", "Planning DAG blueprint...", {"data": blueprint}),
-        *[
-            ("Stage 2a", f"Generating {commit['commit_id']} ({i}/{len(commits)})...", {"commit": commit})
-            for i, commit in enumerate(commits, 1)
-        ],
-        *[
-            ("Stage 2b", f"Generating debug case {case['branch_name']} ({i}/{len(debug_cases)})...",
-             {"debug_case": case})
-            for i, case in enumerate(debug_cases, 1)
-        ],
-    ]
-    attempts = iter(stages)
-    if retry_commit:
-        attempts = iter([*stages[:2], (stages[2][0], stages[2][1], None), *stages[2:]])
+    commits_by_id = {commit["commit_id"]: commit for commit in commits}
+    debug_by_branch = {case["branch_name"]: case for case in debug_cases}
     captured = []
 
     def respond(request):
-        stage, message, answer = next(attempts)
         messages = json.loads(request.content)["messages"]
-        captured.append(message)
-        assert stage in messages[0]["content"]
+        system = messages[0]["content"]
         assert messages[1]["content"].endswith("Paper\nSupplement")
-        assert progress[-1]["message"] == message
-        content = "{" if answer is None else json.dumps(answer)
+        if "# OAW Stage 1:" in system:
+            assert progress[-1]["message"] == "Planning DAG blueprint..."
+            stage_item, answer = "blueprint", {"data": blueprint}
+        elif "# OAW Stage 2a:" in system:
+            stage_item = _dag_context(messages)["target_commit"]["commit_id"]
+            answer = {"commit": commits_by_id[stage_item]}
+        else:
+            assert "# OAW Stage 2b:" in system
+            stage_item = _dag_context(messages)["target_debug_case"]["branch_name"]
+            answer = {"debug_case": debug_by_branch[stage_item]}
+        content = "{" if retry_commit and stage_item == "C2" and stage_item not in captured else json.dumps(answer)
+        captured.append(stage_item)
         return httpx.Response(200, json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
 
     client = httpx.AsyncClient
@@ -275,10 +277,9 @@ async def test_dag_projection_streams_each_stage_and_saves_full_dag(monkeypatch,
                         lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
     result = await run()
     assert result["projections"] == [{"id": "dag", "status": "completed"}]
-    assert next(attempts, None) is None
-    assert len(captured) == len(stages) + int(retry_commit)
-    assert [event["message"] for event in progress if event["step"].startswith("dag_")] == [
-        message for _, message, _ in stages
+    assert sorted(captured) == sorted(["blueprint", *commits_by_id, *debug_by_branch] + ["C2"] * retry_commit)
+    assert [event["step"] for event in progress if event["step"].startswith("dag_")] == [
+        "dag_blueprint", *["dag_commit"] * len(commits), *["dag_debug"] * len(debug_cases),
     ]
     assert [name for name, _ in actions] == [
         "projection_prepare", "projection_prompt", "projection_prompt", "projection_save",
@@ -295,6 +296,101 @@ async def test_dag_projection_streams_each_stage_and_saves_full_dag(monkeypatch,
             "software_engineering_translation_guide": blueprint["software_engineering_translation_guide"],
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_dag_projection_runs_each_stage_concurrently_and_saves_in_plan_order(monkeypatch, dag_transport):
+    run, blueprint, commits, debug_cases, actions, progress = dag_transport
+    commits_by_id = {commit["commit_id"]: commit for commit in commits}
+    debug_by_branch = {case["branch_name"]: case for case in debug_cases}
+    planned = {"dag_commit": list(commits_by_id), "dag_debug": list(debug_by_branch)}
+    finished = {step: [] for step in planned}
+    in_flight = dict.fromkeys(planned, 0)
+    peak = dict.fromkeys(planned, 0)
+    last_finished = {step: asyncio.Event() for step in planned}
+
+    async def complete(base, key, model, messages, parse, **kwargs):
+        if "# OAW Stage 1:" in messages[0]["content"]:
+            return parse({"data": blueprint})
+        context = _dag_context(messages)
+        if "target_commit" in context:
+            step = "dag_commit"
+            stub = context["target_commit"]
+            item = stub["commit_id"]
+            answer = commits_by_id[item]
+            assert context["completed_parent_artifacts"] == {
+                parent: commits_by_id[parent]["expected_commit_artifacts"]
+                for parent in stub["parent_commits"] if parent != "C0"
+            }
+        else:
+            assert set(finished["dag_commit"]) == set(commits_by_id)
+            step = "dag_debug"
+            item = context["target_debug_case"]["branch_name"]
+            answer = debug_by_branch[item]
+            assert context["parent_commit"] == commits_by_id[answer["branched_from_commit"]]
+
+        in_flight[step] += 1
+        peak[step] = max(peak[step], in_flight[step])
+        try:
+            # Let runnable siblings start and force the last item to finish before the first.
+            await asyncio.sleep(0)
+            if item == planned[step][0]:
+                await last_finished[step].wait()
+            result = parse({"data": answer})
+            finished[step].append(item)
+            if item == planned[step][-1]:
+                last_finished[step].set()
+            return result
+        finally:
+            in_flight[step] -= 1
+
+    monkeypatch.setattr(bridge, "_complete", complete)
+    result = await asyncio.wait_for(run(), timeout=5)
+    assert result["projections"] == [{"id": "dag", "status": "completed"}]
+    assert len(commits) > bridge.DAG_STAGE_CONCURRENCY
+    assert actions[-1][0] == "projection_save"
+    assert actions[-1][1]["data"]["commit_dag"] == commits
+    assert actions[-1][1]["data"]["side_branch_debugging_cases"] == debug_cases
+
+    for step, prefix in (("dag_commit", ""), ("dag_debug", "debug case ")):
+        assert 1 < peak[step] <= bridge.DAG_STAGE_CONCURRENCY
+        first, last = planned[step][0], planned[step][-1]
+        assert finished[step].index(last) < finished[step].index(first)
+        assert [event["message"] for event in progress if event["step"] == step] == [
+            f"Generated {prefix}{item} ({done}/{len(planned[step])})"
+            for done, item in enumerate(finished[step], 1)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_dag_projection_cancels_other_commits_on_failure(monkeypatch, dag_transport):
+    run, blueprint, _, _, actions, progress = dag_transport
+    sibling_started = asyncio.Event()
+    pending = asyncio.Event()
+    started = set()
+    cancelled = set()
+
+    async def complete(base, key, model, messages, parse, **kwargs):
+        if "# OAW Stage 1:" in messages[0]["content"]:
+            return parse({"data": blueprint})
+        item = _dag_context(messages)["target_commit"]["commit_id"]
+        if item == "C1":
+            await sibling_started.wait()
+            raise HTTPException(504, "Commit timed out")
+        started.add(item)
+        sibling_started.set()
+        try:
+            await pending.wait()
+        except asyncio.CancelledError:
+            cancelled.add(item)
+            raise
+
+    monkeypatch.setattr(bridge, "_complete", complete)
+    result = await asyncio.wait_for(run(), timeout=5)
+    assert started and cancelled == started
+    assert result["projections"] == [{"id": "dag", "status": "failed", "error": "Commit timed out"}]
+    assert actions[-1][0] == "projection_fail"
+    assert not any(event["step"] in {"dag_commit", "dag_debug"} for event in progress)
 
 
 @pytest.mark.asyncio

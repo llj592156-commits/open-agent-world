@@ -33,6 +33,7 @@ router = APIRouter()
 
 NODE_TYPE = "knowledge.base"
 MINERU_REFERENCE = "OAW_MINERU_TOKEN"
+DAG_STAGE_CONCURRENCY = 4
 
 
 def _mineru_status(services, node):
@@ -313,25 +314,46 @@ async def _run_dag_multistage(base_url, api_key, model, prompt: dict, markdown: 
                   message="Planning DAG blueprint...")
     skeleton = await complete_stage(build_blueprint(prompt, markdown=markdown), parse_blueprint)
 
-    commits: list[dict] = []
-    planned_commits = skeleton["planned_commits"]
-    for index, stub in enumerate(planned_commits, 1):
-        commit_id = stub["commit_id"]
-        await _report(progress, step="dag_commit", project_id=project_id,
-                      message=f"Generating {commit_id} ({index}/{len(planned_commits)})...")
-        messages = build_commit(prompt, markdown=markdown, skeleton=skeleton, commit_stub=stub,
-                                completed_commits=commits)
-        commit = await complete_stage(messages, lambda raw: parse_commit(raw, expected_commit_id=commit_id))
-        commits.append(commit)
+    semaphore = asyncio.Semaphore(DAG_STAGE_CONCURRENCY)
 
-    debug_cases: list[dict] = []
-    planned_debug_cases = skeleton["planned_debug_cases"]
-    for index, stub in enumerate(planned_debug_cases, 1):
-        await _report(progress, step="dag_debug", project_id=project_id,
-                      message=f"Generating debug case {stub['branch_name']} ({index}/{len(planned_debug_cases)})...")
+    async def run_stage(stubs, expand, *, step, label):
+        done = 0
+
+        async def expand_one(stub):
+            nonlocal done
+            async with semaphore:
+                result = await expand(stub)
+                done += 1
+                await _report(progress, step=step, project_id=project_id,
+                              message=f"Generated {label(stub)} ({done}/{len(stubs)})")
+                return result
+
+        tasks = [asyncio.create_task(expand_one(stub)) for stub in stubs]
+        try:
+            return await asyncio.gather(*tasks)
+        except (Exception, asyncio.CancelledError):
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    async def expand_commit(stub):
+        commit_id = stub["commit_id"]
+        # Use the same planned parent interfaces regardless of completion order.
+        messages = build_commit(prompt, markdown=markdown, skeleton=skeleton, commit_stub=stub,
+                                completed_commits=[])
+        return await complete_stage(messages, lambda raw: parse_commit(raw, expected_commit_id=commit_id))
+
+    commits = await run_stage(skeleton["planned_commits"], expand_commit, step="dag_commit",
+                              label=lambda stub: stub["commit_id"])
+
+    async def expand_debug(stub):
         messages = build_debug(prompt, markdown=markdown, skeleton=skeleton, debug_stub=stub,
                                completed_commits=commits)
-        debug_cases.append(await complete_stage(messages, parse_debug))
+        return await complete_stage(messages, parse_debug)
+
+    debug_cases = await run_stage(skeleton["planned_debug_cases"], expand_debug, step="dag_debug",
+                                  label=lambda stub: f"debug case {stub['branch_name']}")
 
     return assemble(skeleton, commits, debug_cases)
 

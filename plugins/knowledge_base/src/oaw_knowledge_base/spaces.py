@@ -16,6 +16,7 @@ from pydantic import Field
 
 from . import projection_graph, projects
 from .actions import Request, _actor, _bounded, _client, _markdown_record, _uuid
+from .dag_space import dag_space
 from .errors import KnowledgeError
 
 
@@ -49,7 +50,8 @@ GRAPH_INSTRUCTION = ("Extract supported entities and relationships from all proj
 # Developer-maintained Spaces: seeded and kept in step with this code, never edited by users.
 BUILTIN_SPACES = ({"name": "Knowledge graph", "kind": "graph", "definition": GRAPH_SCHEMA,
                    "description": "",
-                   "system_prompt": GRAPH_INSTRUCTION},)
+                   "system_prompt": GRAPH_INSTRUCTION},
+                  dag_space())
 
 
 def is_builtin(schema):

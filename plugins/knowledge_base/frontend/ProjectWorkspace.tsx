@@ -2,7 +2,7 @@ import { DocumentMarkdown, WorkspaceEmptyState, WorkspaceSection, WorkspaceToolb
 import type { PluginViewProps } from "@oaw/plugin-api";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowRight, CheckCircle2, ChevronDown, CircleAlert, FileText, FolderOpen, FolderPlus, Layers3, LoaderCircle, Lock, Network, Pencil, Play, Plus, RefreshCw, Search, Sparkles, Square, Table2, Trash2, Upload, X } from "lucide-react";
+import { ArrowRight, CheckCircle2, ChevronDown, CircleAlert, Download, FileText, FolderOpen, FolderPlus, Layers3, LoaderCircle, Lock, Network, Pencil, Play, Plus, RefreshCw, Search, Sparkles, Square, Table2, Trash2, Upload, X } from "lucide-react";
 import { GraphMap } from "./GraphMap";
 import { RecordTable } from "./RecordView";
 import { RunLogModal, type LogEvent } from "./RunLogModal";
@@ -36,6 +36,20 @@ const LIVE_RUN = ["created", "running", "waiting"];
 class Stopped extends Error {}
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+type DagExportResult = { filename: string; media_type: string; content_base64: string;
+  audit?: { all_passed?: boolean; commit_count?: number; debug_count?: number };
+  summary?: { exported_ids?: string[] } };
+function downloadBase64(filename: string, mediaType: string, encoded: string) {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  const url = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
 const fileBase64 = (file: File) => new Promise<string>((resolve, reject) => {
   const reader = new FileReader(); reader.onerror = () => reject(reader.error);
   reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? ""); reader.readAsDataURL(file);
@@ -248,6 +262,8 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
     setSpaceId((value.space as Space).id); setEditor(undefined); await load();
   });
   const currentResult = resultDetail?.id === resultId ? resultDetail : undefined;
+  const isDagResult = !!currentResult && !!currentResult.data && typeof currentResult.data === "object" && !Array.isArray(currentResult.data)
+    && Array.isArray((currentResult.data as { commit_dag?: unknown }).commit_dag);
   const canRunAgent = !deployed && !!agent && typeof host.runAgent === "function";
   const canRun = !!selectedModel || canRunAgent;
   const runBusy = busy || !!agentTask;
@@ -307,6 +323,20 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
     const value = await call("projection_revise", { projection_id: currentResult.id, data: JSON.parse(resultEdit),
       note: revisionNote, expected_revision: currentResult.revision });
     setResultId((value.projection as Projection).id); setResultEdit(undefined); setRevisionNote(""); await load();
+  });
+  const exportDag = (format: "html" | "mab") => currentResult && perform(async () => {
+    const value = await call(format === "html" ? "export_dag_html" : "export_dag_mab", {
+      projection_id: currentResult.id,
+      max_tier: "T1_WORKSTATION_MINUTES",
+      include_debug: true,
+    }) as DagExportResult;
+    downloadBase64(value.filename, value.media_type, value.content_base64);
+    const count = value.summary?.exported_ids?.length;
+    setNotice(value.audit?.all_passed === false
+      ? t("Exported {v0}; the DAG audit still has warnings", { v0: value.filename })
+      : count === undefined
+        ? t("Exported {v0}", { v0: value.filename })
+        : t("Exported {v0} with {v1} tasks", { v0: value.filename, v1: count }));
   });
   // One Stop for every kind of extraction. It does not go through perform(): a busy
   // card must still be stoppable. A cancelled run leaves its projection "running", so
@@ -445,7 +475,7 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
               {currentResult.error && <p role="alert" className="knowledge-error">{currentResult.error}</p>}
               {currentResult.stale && <div role="status" className="knowledge-confirm"><p>{currentResult.stale_reason} {t("Review it, or extract again from the current files.")}</p>
                 <div className="project-action-row"><button type="button" className="knowledge-primary" disabled={runBusy || !canRun} onClick={() => void execute([currentResult.project_id], true, currentResult.space_id)}><RefreshCw size={15} />{t("Re-extract")}</button></div></div>}
-              {currentResult.status === "completed" && <><div className="project-result-actions"><button type="button" disabled={runBusy || !canRun} onClick={() => void review()}><Sparkles size={15} />{t("Review result")}</button><button type="button" disabled={runBusy || !canRun} onClick={() => setPostProcess("")}><Layers3 size={15} />{t("Post-process")}</button><button type="button" disabled={runBusy} onClick={() => { setResultEdit(pretty(currentResult.data)); setRevisionNote(""); }}><Pencil size={15} />{t("Edit result")}</button>
+              {currentResult.status === "completed" && <><div className="project-result-actions">{isDagResult && <><button type="button" disabled={runBusy} onClick={() => void exportDag("html")}><Download size={15} />{t("Export DAG HTML")}</button><button type="button" disabled={runBusy} onClick={() => void exportDag("mab")}><Download size={15} />{t("Export MAB Tasks")}</button></>}<button type="button" disabled={runBusy || !canRun} onClick={() => void review()}><Sparkles size={15} />{t("Review result")}</button><button type="button" disabled={runBusy || !canRun} onClick={() => setPostProcess("")}><Layers3 size={15} />{t("Post-process")}</button><button type="button" disabled={runBusy} onClick={() => { setResultEdit(pretty(currentResult.data)); setRevisionNote(""); }}><Pencil size={15} />{t("Edit result")}</button>
                 <button type="button" disabled={runBusy || !canRun} onClick={() => void execute([currentResult.project_id], true, currentResult.space_id)}><RefreshCw size={15} />{t("Re-extract")}</button></div>
                 {postProcess !== undefined && <form className="project-space-editor" onSubmit={event => { event.preventDefault(); void review(postProcess); }}><label>{t("Post-processing instructions")}<textarea aria-label={t("Post-processing instructions")} rows={3} value={postProcess} onChange={event => setPostProcess(event.target.value)} placeholder={t("For example: normalize units and check the reported values against the source.")} /></label><div className="project-action-row"><button type="button" onClick={() => setPostProcess(undefined)}>{t("Cancel")}</button><button type="submit" className="knowledge-primary" disabled={busy || !postProcess.trim()}>{t("Run post-processing")}</button></div></form>}
                 {resultEdit !== undefined ? <div className="project-space-editor"><label>{t("Result JSON")}<textarea aria-label={t("Result JSON")} rows={14} className="project-code" value={resultEdit} onChange={event => setResultEdit(event.target.value)} /></label><label>{t("Revision note")}<input aria-label={t("Revision note")} value={revisionNote} onChange={event => setRevisionNote(event.target.value)} /></label><div className="project-action-row"><button type="button" onClick={() => setResultEdit(undefined)}>{t("Cancel")}</button><button type="button" className="knowledge-primary" disabled={busy || !revisionNote.trim()} onClick={() => void revise()}>{t("Save revision")}</button></div></div>

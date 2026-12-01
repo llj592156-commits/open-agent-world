@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from . import actions, insights, projects, schema_draft, spaces
+from . import actions, dag_export, insights, projects, schema_draft, spaces
 
 
 @dataclass(frozen=True)
@@ -142,6 +142,12 @@ OPERATIONS: tuple[Operation, ...] = (
         description='List or read reusable Space definitions: JSON Schema, extraction instructions and output kind. Spaces project original Markdown directly, without a knowledge frame.', tool_name='knowledge_spaces'),
     Operation('space_manage', spaces.space_manage, spaces.SpaceManage,
         description='Create or update a Space from the user objective. Reuse suitable Spaces. Definition updates create a new schema version; they do not silently rewrite results.', tool_name='knowledge_space_manage'),
+    Operation('dag_audit', dag_export.dag_audit, dag_export.DagAuditRequest,
+        description='Audit a completed Research-as-Repo DAG projection for cycles, missing parents, invalid compute tiers, TBD markers and phantom C0 files.', tool_name='knowledge_dag_audit'),
+    Operation('export_dag_html', dag_export.export_dag_html, dag_export.DagExportRequest,
+        description='Export a completed Research-as-Repo DAG projection as a standalone offline HTML explorer.'),
+    Operation('export_dag_mab', dag_export.export_dag_mab, dag_export.DagExportRequest,
+        description='Export selected Research-as-Repo DAG commits as a MATTER task-pack ZIP with private test files.'),
     Operation('projections', spaces.projections, spaces.Projections,
         description='Read project-specific Space results and their source evidence, schema version and history. Batch selection never creates a new arbitrary document-set draft.', tool_name='knowledge_projections'),
     Operation('projection_prepare', spaces.projection_prepare, spaces.ProjectionPrepare,
@@ -161,7 +167,7 @@ OPERATIONS: tuple[Operation, ...] = (
 BY_NAME: dict[str, Operation] = {operation.name: operation for operation in OPERATIONS}
 AGENT_OPERATIONS: tuple[Operation, ...] = tuple(item for item in OPERATIONS if item.agent)
 
-READ_ACTIONS = ("overview", "sources", "markdown", "search", "schemas", "projects", "spaces", "projections",
+READ_ACTIONS = ("overview", "sources", "markdown", "search", "schemas", "projects", "spaces", "projections", "dag_audit",
                "projection_prompt", "projection_review_prompt", "experiments", "experiment_bundles",
                "insights", "graph", "graph_index", "jobs")
 EXTRACT_ACTIONS = READ_ACTIONS + ("projection_prepare", "projection_save", "projection_fail", "projection_revise")

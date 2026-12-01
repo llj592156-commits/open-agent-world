@@ -145,28 +145,89 @@ def _credentials(services, reference):
 EXTRACT_MAX_CHARS = 400_000
 
 
+def _model_max_tokens(services, reference):
+    if not reference.startswith(MODEL_REF_PREFIX):
+        return None
+    limits = ModelConnectionStore(services.llm_settings).context_limits(reference)
+    return limits[1] if limits else None
+
+
 async def _check_node(node_id, services):
     async with services._node_mutation(read_only=True):
         if services.world.get_card(node_id).type != NODE_TYPE:
             raise HTTPException(422, "Expected a Knowledge base node")
 
 
-async def _complete(base_url, api_key, model, messages, parse, *, timeout=300):
+MODEL_REQUEST_TIMEOUT_SECONDS = 900
+MODEL_TRUNCATED_MESSAGE = (
+    "The model stopped at its output-token limit before returning complete JSON. "
+    "Increase the model's maximum output tokens in Settings or connect an Agent for paged extraction."
+)
+
+
+def _message_text(message):
+    content = message["content"]
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") in {"text", "output_text"}:
+                value = part.get("text")
+                if isinstance(value, str):
+                    parts.append(value)
+        if parts:
+            return "".join(parts)
+    raise TypeError("The model response has no text content")
+
+
+def _json_value(text):
+    """Accept plain JSON and the fenced JSON some OpenAI-compatible models emit."""
+    value = text.strip()
+    if value.startswith("```"):
+        fenced = value.splitlines()
+        if fenced and fenced[0].startswith("```"):
+            fenced = fenced[1:]
+        if fenced and fenced[-1].strip() == "```":
+            fenced = fenced[:-1]
+        value = "\n".join(fenced).strip()
+    try:
+        return json.loads(value)
+    except ValueError:
+        start, end = value.find("{"), value.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        return json.loads(value[start:end + 1])
+
+
+async def _complete(base_url, api_key, model, messages, parse, *, timeout=MODEL_REQUEST_TIMEOUT_SECONDS, max_tokens=None):
     """One JSON-mode chat completion, parsed by the plugin. Never returns provider
     exception bodies: they may contain request credentials."""
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        limits = httpx.Timeout(connect=30.0, read=timeout, write=60.0, pool=30.0)
+        async with httpx.AsyncClient(timeout=limits, follow_redirects=False) as client:
+            payload = {"model": model, "response_format": {"type": "json_object"}, "messages": messages}
+            if max_tokens is not None:
+                payload["max_tokens"] = max_tokens
             response = await client.post(base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}"} if api_key and api_key != "oaw-no-auth" else {},
-                json={"model": model, "response_format": {"type": "json_object"}, "messages": messages})
+                json=payload)
         if response.status_code != 200:
             raise HTTPException(502, f"The model returned HTTP {response.status_code}; check the model, quota and connection settings")
-        return parse(response.json()["choices"][0]["message"]["content"])
+        choice = response.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise HTTPException(502, MODEL_TRUNCATED_MESSAGE)
+        return parse(_json_value(_message_text(choice["message"])))
     except HTTPException:
         raise
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-        raise HTTPException(502, "The extraction request failed or returned malformed JSON; check the connection and retry") from None
-
+    except httpx.TimeoutException:
+        raise HTTPException(504, f"The model did not finish within {timeout} seconds. Retry with a faster model or connect an Agent for paged extraction.") from None
+    except httpx.HTTPError:
+        raise HTTPException(502, "The model connection failed before a complete response was received; check the connection and retry.") from None
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(502, "The model returned malformed JSON; retry, or connect an Agent if the Space output is large.") from None
 
 async def _paged_prompt(services, node_id, action, arguments):
     """One prompt's whole document, following ``has_more`` up to ``EXTRACT_MAX_CHARS``."""
@@ -226,9 +287,55 @@ def _stream(run: Callable[[Progress], Awaitable[dict]]) -> StreamingResponse:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-# One chunk of a document per knowledge call: consecutive sections are grouped up to
-# this many characters, so a long paper is read a few sections at a time (as MKB's
-# agent does) instead of as one 400k-character prompt that dilutes the model's attention.
+def _is_dag_space(prompt: dict) -> bool:
+    space = prompt.get("space") if isinstance(prompt, dict) else None
+    return isinstance(space, dict) and space.get("name") == "research_as_repo_dag"
+
+
+async def _run_dag_multistage(base_url, api_key, model, prompt: dict, markdown: str, *,
+                              max_tokens: int | None, progress: Progress, project_id: str) -> dict:
+    (build_blueprint, parse_blueprint, build_commit, parse_commit, build_debug, parse_debug,
+     assemble) = _builders(
+        "dag_space", "build_dag_stage1_messages", "parse_dag_stage1",
+        "build_dag_commit_messages", "parse_dag_commit",
+        "build_dag_debug_messages", "parse_dag_debug", "assemble_dag_projection",
+    )
+
+    async def complete_stage(messages, parse):
+        try:
+            return await _complete(base_url, api_key, model, messages, parse, max_tokens=max_tokens)
+        except HTTPException as error:
+            if error.status_code != 502 or error.detail == MODEL_TRUNCATED_MESSAGE:
+                raise
+        return await _complete(base_url, api_key, model, messages, parse, max_tokens=max_tokens)
+
+    await _report(progress, step="dag_blueprint", project_id=project_id,
+                  message="Planning DAG blueprint...")
+    skeleton = await complete_stage(build_blueprint(prompt, markdown=markdown), parse_blueprint)
+
+    commits: list[dict] = []
+    planned_commits = skeleton["planned_commits"]
+    for index, stub in enumerate(planned_commits, 1):
+        commit_id = stub["commit_id"]
+        await _report(progress, step="dag_commit", project_id=project_id,
+                      message=f"Generating {commit_id} ({index}/{len(planned_commits)})...")
+        messages = build_commit(prompt, markdown=markdown, skeleton=skeleton, commit_stub=stub,
+                                completed_commits=commits)
+        commit = await complete_stage(messages, lambda raw: parse_commit(raw, expected_commit_id=commit_id))
+        commits.append(commit)
+
+    debug_cases: list[dict] = []
+    planned_debug_cases = skeleton["planned_debug_cases"]
+    for index, stub in enumerate(planned_debug_cases, 1):
+        await _report(progress, step="dag_debug", project_id=project_id,
+                      message=f"Generating debug case {stub['branch_name']} ({index}/{len(planned_debug_cases)})...")
+        messages = build_debug(prompt, markdown=markdown, skeleton=skeleton, debug_stub=stub,
+                               completed_commits=commits)
+        debug_cases.append(await complete_stage(messages, parse_debug))
+
+    return assemble(skeleton, commits, debug_cases)
+
+
 async def run_project_space(node_id: str, request: ProjectSpaceRequest, services,
                             progress: Progress = None) -> dict:
     """Project source Markdown through the plugin's versioned Space operations."""
@@ -237,6 +344,7 @@ async def run_project_space(node_id: str, request: ProjectSpaceRequest, services
     if not reference:
         raise HTTPException(422, "Configure a model connection or connect an Agent first")
     base_url, api_key, model = _credentials(services, reference)
+    max_tokens = _model_max_tokens(services, reference)
     build_messages, parse_output = _builders("spaces", "build_messages", "parse_output")
     prepared = await invoke_resource_action(services, node_id, "projection_prepare",
         ResourceActionRequest(arguments={"project_ids": request.project_ids,
@@ -255,7 +363,13 @@ async def run_project_space(node_id: str, request: ProjectSpaceRequest, services
                     {"projection_id": item["id"]})
                 if truncated:
                     raise HTTPException(422, "This project exceeds the direct model input limit. Use a connected Agent to read all Markdown windows.")
-                data = await _complete(base_url, api_key, model, build_messages(prompt, markdown=markdown), parse_output)
+                if _is_dag_space(prompt):
+                    data = await _run_dag_multistage(
+                        base_url, api_key, model, prompt, markdown, max_tokens=max_tokens,
+                        progress=progress, project_id=item["project_id"],
+                    )
+                else:
+                    data = await _complete(base_url, api_key, model, build_messages(prompt, markdown=markdown), parse_output, max_tokens=max_tokens)
                 saved = await invoke_resource_action(services, node_id, "projection_save",
                     ResourceActionRequest(arguments={"projection_id": item["id"], "data": data,
                         "expected_revision": prompt["expected_revision"]}))
@@ -287,6 +401,7 @@ async def run_projection_review(node_id: str, request: ProjectionReviewRequest, 
     if not reference:
         raise HTTPException(422, "Configure a model connection or connect an Agent first")
     base_url, api_key, model = _credentials(services, reference)
+    max_tokens = _model_max_tokens(services, reference)
     build_messages, parse_output = _builders("spaces", "build_messages", "parse_output")
     prompt, markdown, truncated = await _paged_prompt(services, node_id, "projection_review_prompt",
         {"projection_id": request.projection_id})
@@ -296,7 +411,7 @@ async def run_projection_review(node_id: str, request: ProjectionReviewRequest, 
     messages = build_messages(prompt, markdown=markdown, review=True)
     if request.instruction.strip():
         messages.append({"role": "user", "content": request.instruction.strip()})
-    data = await _complete(base_url, api_key, model, messages, parse_output)
+    data = await _complete(base_url, api_key, model, messages, parse_output, max_tokens=max_tokens)
     return await invoke_resource_action(services, node_id, "projection_revise",
         ResourceActionRequest(arguments={"projection_id": request.projection_id, "data": data,
             "expected_revision": prompt["expected_revision"], "note": request.instruction.strip() or "Optional source evidence review"}))
@@ -311,8 +426,9 @@ async def run_experiment_extract(node_id: str, request: ExperimentExtractRequest
     prompt, markdown, truncated = await _paged_prompt(services, node_id, "experiment_extract_prompt",
                                                       {"bundle_id": request.bundle_id})
     base_url, api_key, model = _credentials(services, request.model)
+    max_tokens = _model_max_tokens(services, request.model)
     build_messages, parse_extract = _builders("experiment_prompt", "build_messages", "parse_extract")
-    records = await _complete(base_url, api_key, model, build_messages(prompt, markdown=markdown), parse_extract)
+    records = await _complete(base_url, api_key, model, build_messages(prompt, markdown=markdown), parse_extract, max_tokens=max_tokens)
 
     saved = await invoke_resource_action(services, node_id, "experiment_save",
         ResourceActionRequest(arguments={"bundle_id": request.bundle_id, "records": records,
@@ -328,13 +444,14 @@ async def run_schema_draft(node_id: str, request: SchemaDraftRequest, services) 
     reviews the draft in the editor and creates the schema themselves."""
     await _check_node(node_id, services)
     base_url, api_key, model = _credentials(services, request.model)
+    max_tokens = _model_max_tokens(services, request.model)
     build_messages, parse_draft = _builders("schema_draft", "build_messages", "parse_draft")
     try:
         messages = build_messages([turn.model_dump() for turn in request.messages],
                                   [sample.model_dump() for sample in request.samples], request.current)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
-    answer = await _complete(base_url, api_key, model, messages, lambda content: content)
+    answer = await _complete(base_url, api_key, model, messages, lambda content: content, max_tokens=max_tokens)
     try:
         return parse_draft(answer)
     except ValueError as error:  # the message names what to fix; ask again or edit by hand

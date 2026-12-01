@@ -5,7 +5,7 @@ description = "Research knowledge base: raw data to markdown, projection, review
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.11,<3",
-    "mat-know-base @ git+https://github.com/theAfish/mat_know_base.git@0d05057e5fdbd821ec96c99227266d4c5e0d6af6",
+    "mat-know-base @ git+https://github.com/llj592156-commits/mat_know_base.git@30f39da302fd824a22d2f36a8a97cf10018f2d5f",
     # The converter uses the standalone to_markdown API (removed in 2.x).
     # Intel macOS must avoid the 1.x layout/ONNX closure: coloredlogs ships
     # a .pth hook rejected by the shared-adapter wheel boundary.
@@ -15,6 +15,10 @@ dependencies = [
     "pymupdf>=1.25,<2",
     "openpyxl>=3.1,<4",
     "httpx>=0.28,<1",
+    # The card uses MKB's SQLite-backed repositories in-process.
+    "sqlalchemy[asyncio]>=2.0,<3",
+    # MKB's SQL models register pgvector columns during import.
+    "pgvector>=0.3,<1",
 ]
 
 [tool.hatch.metadata]

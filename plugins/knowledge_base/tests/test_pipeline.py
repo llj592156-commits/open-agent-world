@@ -355,7 +355,9 @@ def test_experiment_schemas_and_projection_spaces_have_separate_contracts(card):
     space = run(card, spaces.space_manage, operation="create", name="Report table", kind="table",
                 definition=SCHEMA, system_prompt="Extract a report.")["space"]
     assert [item["name"] for item in run(card, actions.schemas)["schemas"]] == ["Synthesis run"]
-    assert [item["name"] for item in run(card, spaces.spaces)["spaces"]] == ["Knowledge graph", "Report table"]
+    assert [item["name"] for item in run(card, spaces.spaces)["spaces"]] == [
+        "Knowledge graph", "Report table", "research_as_repo_dag",
+    ]
     with pytest.raises(KnowledgeError):
         _bundle(card, space)
     with pytest.raises(ValueError):

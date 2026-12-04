@@ -265,7 +265,10 @@ def test_builtin_graph_space_is_seeded_read_only_and_kept_in_step_with_the_code(
     kb = kb_for(card)
     listed = spaces.spaces(card, {})["spaces"]
     builtin = [item for item in listed if item["builtin"]]
-    assert [item["name"] for item in builtin] == ["Knowledge graph"] and builtin[0]["kind"] == "graph"
+    assert [(item["name"], item["kind"]) for item in builtin] == [
+        ("Knowledge graph", "graph"),
+        ("research_as_repo_dag", "table"),
+    ]
     assert builtin[0]["definition"] == spaces.GRAPH_SCHEMA
 
     with pytest.raises(KnowledgeError, match="Built-in"):

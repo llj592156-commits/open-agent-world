@@ -133,8 +133,8 @@ class MatCreatorRuntime(RuntimeProvider):
         model = self.provider.resolve_model(config.model)
         if model.adapter == "typesafe":
             raise AgentConfigurationError("MatCreator uses ADK/LiteLLM. Select an OpenAI, Anthropic, Gemini or legacy model connection.")
-        scope = hashlib.sha256((context.context_id or "direct").encode()).hexdigest()
-        root = self.provider.runtime_state_directory(config.agent_id) / "matcreator" / scope
+        scope = hashlib.sha256((context.context_id or "direct").encode()).hexdigest()[:16]
+        root = self.provider.runtime_state_directory(config.agent_id) / "mc" / scope
         root.mkdir(parents=True, exist_ok=True)
         worker = Path(__file__).with_name("native_worker.py")
         try:

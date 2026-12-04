@@ -1,7 +1,17 @@
-"""Expose published graphs and structured records without coupling the chart Pack to MKB."""
+"""Expose published graphs, structured records, and Research-as-Repo task packs."""
 from open_agent_world.plugin_api import NodeDataSource, ResourceValidationError
-from . import actions
+from . import actions, dag_export
 from .entry_schema import expand
+
+
+DAG_MAB_FIELDS = [
+    {"name": "projection_id", "type": "string"},
+    {"name": "project_name", "type": "string"},
+    {"name": "filename", "type": "string"},
+    {"name": "content_base64", "type": "string"},
+    {"name": "task_count", "type": "number"},
+    {"name": "skipped_count", "type": "number"},
+]
 
 
 def resolve(definition, root, depth=0):
@@ -74,7 +84,22 @@ def schemas(context):
     items = kb.schemas.list(limit=100)
     for schema in items:
         result.extend(datasets(schema))
-    return {"schemas": result, "truncated": len(items) >= 100}
+    projections = kb.oaw_projections.list(limit=500)
+    for projection in projections:
+        data = projection.get("data")
+        if (projection.get("status") != "completed" or not isinstance(data, dict)
+                or not isinstance(data.get("commit_dag"), list) or not data["commit_dag"]):
+            continue
+        projection_id = projection["id"]
+        project_name = projection.get("project_name") or ""
+        result.append({
+            "id": f"dag_mab:{projection_id}",
+            "label": f"MAB Task Pack · {project_name} ({projection_id[:8]})",
+            "kind": "table",
+            "aggregates": False,
+            "fields": DAG_MAB_FIELDS,
+        })
+    return {"schemas": result, "truncated": len(items) >= 100 or len(projections) >= 500}
 
 
 def get_value(record, path):
@@ -87,6 +112,28 @@ def read(context, query):
     if query.schema_id == "graph":
         return actions._client(context).oaw_graph_store.dataset(
             limit=query.limit, entity_type=query.entity_type, relation_type=query.relation_type)
+    if query.schema_id.startswith("dag_mab:"):
+        if query.aggregate != "none":
+            raise ResourceValidationError("DAG task pack datasets do not support aggregation")
+        fields = [field["name"] for field in DAG_MAB_FIELDS]
+        columns = query.columns or fields
+        if any(column not in fields for column in columns):
+            raise ResourceValidationError("Unknown schema field")
+        projection_id = query.schema_id.split(":", 1)[1]
+        exported = dag_export.export_dag_mab(context, {"projection_id": projection_id})
+        kb = actions._client(context)
+        summary = exported.get("summary", {})
+        row = {
+            "projection_id": projection_id,
+            "project_name": kb.oaw_projections.require(projection_id).get("project_name") or "",
+            "filename": exported["filename"],
+            "content_base64": exported["content_base64"],
+            "task_count": len(summary.get("exported_ids", [])),
+            "skipped_count": (len(summary.get("skipped_heavy_commits", []))
+                              + len(summary.get("skipped_heavy_debug_cases", []))),
+        }
+        return {"kind": "table", "columns": columns, "rows": [[row[c] for c in columns]],
+                "truncated": False, "scope": "dag mab task pack"}
     if query.aggregate != "none":
         raise ResourceValidationError("This source exposes bounded records; aggregate in a SQL data source")
     kb = actions._client(context)

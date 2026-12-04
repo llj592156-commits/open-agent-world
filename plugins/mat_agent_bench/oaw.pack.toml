@@ -1,0 +1,23 @@
+schema_version = 3
+
+[compatibility]
+plugin_api = "1.27"
+oaw = ">=0.1.0"
+
+[distribution]
+id = "mat.agent_bench"
+name = "MatAgentBench"
+
+[plugin]
+owner = "mat.agent_bench"
+packs = ["mat.agent_bench.default"]
+node_types = ["mat.agent_bench"]
+
+[components.backend]
+project = "pyproject.toml"
+mode = "host-adapter"
+
+[components.frontend]
+entry = "frontend/index.tsx"
+project = "frontend/package.json"
+mode = "pack-build"

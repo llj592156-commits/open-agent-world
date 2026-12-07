@@ -12,17 +12,34 @@ type DataFileRef = { key: string; path: string; description: string };
 type QuestionDetail = Question & {
   prompt: string; data_files?: DataFileRef[]; constraints: string[]; expected_artifacts: string[]; check_types: string[];
 };
-type ExportedDataFile = { path: string; size_bytes: number; content_base64: string };
+type ExportedDataFile = { path: string; size_bytes: number; content_base64: string; kind?: "data" | "starter" };
+type SandboxWorkspace = { directory: string; sessionId?: string };
+type SandboxWorkspaceMode = "isolated" | "continue_dag";
 type SandboxCandidate = { id: string; name: string; connectedToAgent: boolean };
 type SandboxEntry = { name: string; path: string; directory: boolean; blocked?: boolean; size?: number };
-type PlanNode = { id: string; kind?: string; status?: string; label?: string; detail?: string };
+type PlanNode = {
+  id: string;
+  kind?: string;
+  status?: string;
+  label?: string;
+  detail?: string;
+  plan_id?: string | null;
+  realized_by?: string | null;
+};
 type LiveAgentRun = {
   run_id: string;
   status: string;
   created_at?: string;
+  updated_at?: string;
   finished_at?: string | null;
   error?: string | null;
   tool_count: number;
+  active_tools: number;
+  execution_phase?: string;
+  awaiting?: string | null;
+  last_signal?: string | null;
+  progress_text?: string | null;
+  activity_label: string;
   plan_title?: string;
   plan_nodes: PlanNode[];
 };
@@ -153,57 +170,268 @@ async function fetchAgentSandboxInfo(agentId: string): Promise<{ sandboxes: Sand
   return { sandboxes, modelName: cfgModel };
 }
 
-async function fetchLatestAgentRun(agentId: string): Promise<LiveAgentRun | null> {
-  const resp = await fetch(`/api/runs?agent_id=${encodeURIComponent(agentId)}`);
-  if (!resp.ok) return null;
-  const rows = await resp.json() as Array<{
-    run_id: string;
-    status: string;
-    created_at?: string;
-    finished_at?: string | null;
-    error?: string | null;
-    lifecycle?: {
-      tool_count?: number;
-      execution_graph?: { title?: string; nodes?: PlanNode[] };
+type BatchItemState = "pending" | "staging" | "running" | "approving" | "grading" | "passed" | "failed" | "error" | "stopped";
+interface BatchQueueItem {
+  questionId: string;
+  title: string;
+  state: BatchItemState;
+  score?: number;
+  passedCount?: number;
+  totalCount?: number;
+  runId?: string;
+  durationMs?: number;
+  detail?: string;
+}
+
+interface PersistedBatchState {
+  selectedIds: string[];
+  items: BatchQueueItem[];
+  workspacePolicy: "isolated" | "smart_dag";
+  autoApprove: boolean;
+  onFailure: "continue" | "stop";
+  activeQuestionId?: string;
+  activeRunId?: string;
+  activeStage?: BatchItemState;
+  wasRunning: boolean;
+  updatedAt: number;
+}
+
+const BATCH_STORAGE_PREFIX = "mab_batch_queue_v1:";
+
+function loadPersistedBatchState(cardId: string): PersistedBatchState | null {
+  try {
+    const raw = window.localStorage.getItem(BATCH_STORAGE_PREFIX + cardId);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedBatchState>;
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      selectedIds: Array.isArray(parsed.selectedIds) ? parsed.selectedIds.filter((s): s is string => typeof s === "string") : [],
+      items: Array.isArray(parsed.items) ? parsed.items : [],
+      workspacePolicy: parsed.workspacePolicy === "smart_dag" ? "smart_dag" : "isolated",
+      autoApprove: typeof parsed.autoApprove === "boolean" ? parsed.autoApprove : true,
+      onFailure: parsed.onFailure === "stop" ? "stop" : "continue",
+      activeQuestionId: typeof parsed.activeQuestionId === "string" ? parsed.activeQuestionId : undefined,
+      activeRunId: typeof parsed.activeRunId === "string" ? parsed.activeRunId : undefined,
+      activeStage: parsed.activeStage,
+      wasRunning: Boolean(parsed.wasRunning),
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
     };
-  }>;
-  if (!Array.isArray(rows) || !rows.length) return null;
-  // /api/runs returns oldest-first in some builds; pick latest by created_at
-  const latest = [...rows].sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")))[0];
-  const eg = latest.lifecycle?.execution_graph;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedBatchState(cardId: string, state: PersistedBatchState): void {
+  try {
+    window.localStorage.setItem(BATCH_STORAGE_PREFIX + cardId, JSON.stringify(state));
+  } catch {
+    // Ignore quota or storage restriction errors
+  }
+}
+
+function formatElapsedMs(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "interrupted", "cancelled", "error"]);
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise(resolve => window.setTimeout(resolve, ms));
+}
+
+type RawRunToolTraceEntry = {
+  type?: string;
+  tool_name?: string;
+  name?: string;
+  phase?: string;
+  text?: string;
+  author?: string;
+  timestamp?: string;
+};
+
+type RawAgentRunRow = {
+  run_id: string;
+  status: string;
+  created_at?: string;
+  updated_at?: string;
+  finished_at?: string | null;
+  error?: string | null;
+  lifecycle?: {
+    tool_count?: number;
+    active_tools?: number;
+    awaiting?: string | null;
+    last_signal?: string | null;
+    progress?: string | { text?: string; phase?: string } | null;
+    model_requests?: Array<unknown>;
+    tool_trace?: RawRunToolTraceEntry[];
+    execution_graph?: { phase?: string; title?: string; nodes?: PlanNode[] };
+  };
+};
+
+function extractProgressText(progress: RawAgentRunRow["lifecycle"] extends infer L ? L extends { progress?: infer P } ? P : unknown : unknown): string | null {
+  if (typeof progress === "string" && progress.trim()) return progress.trim();
+  if (progress && typeof progress === "object") {
+    const obj = progress as { text?: unknown; phase?: unknown };
+    if (typeof obj.text === "string" && obj.text.trim()) return obj.text.trim();
+    if (typeof obj.phase === "string" && obj.phase.trim()) return obj.phase.trim();
+  }
+  return null;
+}
+
+function extractActivityLabel(row: RawAgentRunRow): string {
+  const lc = row.lifecycle;
+  const egPhase = lc?.execution_graph?.phase;
+  const progressText = extractProgressText(lc?.progress);
+  const activeTools = Number(lc?.active_tools ?? 0);
+  const trace = Array.isArray(lc?.tool_trace) ? lc.tool_trace : [];
+  const lastTrace = trace.length ? trace[trace.length - 1] : undefined;
+
+  if (row.status === "succeeded") {
+    if (egPhase === "waiting") return "Waiting for external background job";
+    return "Completed";
+  }
+  if (row.status === "cancelled") return "Cancelled";
+  if (row.status === "failed") return row.error ? `Failed: ${row.error.slice(0, 80)}` : "Failed";
+  if (row.status === "interrupted") return "Interrupted";
+
+  if (row.status === "waiting" || egPhase === "waiting" || lc?.awaiting) {
+    return `Waiting${lc?.awaiting ? `: ${lc.awaiting}` : ""}`;
+  }
+  if (progressText && /compact/i.test(progressText)) {
+    return progressText;
+  }
+  if (activeTools > 0 || lastTrace?.type === "tool_started") {
+    const toolName = lastTrace?.tool_name || lastTrace?.name;
+    if (toolName) return `Running tool: ${toolName}`;
+    return `Running ${activeTools || 1} tool call(s)…`;
+  }
+  if (Array.isArray(lc?.model_requests) && lc.model_requests.length > 0) {
+    return "Calling model…";
+  }
+  if (progressText) return progressText;
+  if (lastTrace?.type === "tool_completed") {
+    const toolName = lastTrace.tool_name || lastTrace.name;
+    return toolName ? `Thinking after ${toolName}…` : "Thinking after tool call…";
+  }
+  if (lastTrace?.type === "agent_progress" && (lastTrace.text || lastTrace.phase)) {
+    return String(lastTrace.text || lastTrace.phase);
+  }
+  if (lc?.last_signal === "agent_progress") return "Agent reasoning…";
+  return row.status === "running" ? "Calling model / thinking…" : row.status;
+}
+
+async function fetchAgentRunRows(agentId: string): Promise<RawAgentRunRow[]> {
+  const resp = await fetch(`/api/runs?agent_id=${encodeURIComponent(agentId)}`);
+  if (!resp.ok) return [];
+  const rows = await resp.json() as RawAgentRunRow[];
+  return Array.isArray(rows) ? rows : [];
+}
+
+function toLiveAgentRun(row: RawAgentRunRow): LiveAgentRun {
+  const eg = row.lifecycle?.execution_graph;
   const planNodes = (eg?.nodes ?? []).filter(n => n.kind === "plan");
   return {
-    run_id: latest.run_id,
-    status: latest.status,
-    created_at: latest.created_at,
-    finished_at: latest.finished_at,
-    error: latest.error,
-    tool_count: Number(latest.lifecycle?.tool_count ?? 0),
+    run_id: row.run_id,
+    status: row.status,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    finished_at: row.finished_at,
+    error: row.error,
+    tool_count: Number(row.lifecycle?.tool_count ?? 0),
+    active_tools: Number(row.lifecycle?.active_tools ?? 0),
+    execution_phase: eg?.phase,
+    awaiting: row.lifecycle?.awaiting ?? null,
+    last_signal: row.lifecycle?.last_signal ?? null,
+    progress_text: extractProgressText(row.lifecycle?.progress),
+    activity_label: extractActivityLabel(row),
     plan_title: eg?.title,
     plan_nodes: planNodes,
   };
 }
 
-async function ensureSandboxReady(sandboxId: string): Promise<string> {
+async function fetchAgentRunById(runId: string): Promise<LiveAgentRun | null> {
+  if (!runId) return null;
+  const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}`);
+  if (!resp.ok) return null;
+  const row = await resp.json() as RawAgentRunRow;
+  if (!row?.run_id) return null;
+  return toLiveAgentRun(row);
+}
+
+async function fetchLatestAgentRun(agentId: string): Promise<LiveAgentRun | null> {
+  const rows = await fetchAgentRunRows(agentId);
+  if (!rows.length) return null;
+  // /api/runs returns oldest-first in some builds; pick latest by created_at
+  const latest = [...rows].sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")))[0];
+  return toLiveAgentRun(latest);
+}
+
+async function dispatchAgentRun(
+  agentId: string,
+  prompt: string,
+  freshContext = false,
+  sessionId?: string,
+): Promise<string> {
+  const resp = await fetch(`/api/agents/${encodeURIComponent(agentId)}/run`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-OAW-State-Session": sessionId || "default",
+    },
+    body: JSON.stringify({
+      prompt,
+      ...(freshContext ? { fresh_context: true } : {}),
+    }),
+  });
+  const text = await resp.text().catch(() => "");
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = text ? JSON.parse(text) as Record<string, unknown> : null;
+  } catch {
+    payload = null;
+  }
+  if (!resp.ok) {
+    const errObj = payload?.error as { message?: string } | undefined;
+    const msg = errObj?.message || (typeof payload?.detail === "string" ? payload.detail : "") || text || resp.statusText;
+    throw new Error(`Failed to start Agent run (${resp.status}): ${msg}`);
+  }
+  const runId = typeof payload?.run_id === "string" ? payload.run_id.trim() : "";
+  if (!runId) {
+    throw new Error(`Agent run request accepted but no run_id was returned: ${text.slice(0, 200)}`);
+  }
+  return runId;
+}
+
+function sandboxSessionHeaders(sessionId?: string): Record<string, string> {
+  return sessionId ? { "X-OAW-State-Session": sessionId } : {};
+}
+
+async function ensureSandboxReady(sandboxId: string): Promise<SandboxWorkspace> {
   const startResp = await fetch(`/api/sandboxes/${encodeURIComponent(sandboxId)}/start`, { method: "POST" });
   if (!startResp.ok && startResp.status !== 409) {
     const detail = await startResp.text().catch(() => "");
     throw new Error(`Could not start Sandbox (${startResp.status}): ${detail || startResp.statusText}`);
   }
   const ctxResp = await fetch(`/api/nodes/${encodeURIComponent(sandboxId)}/workspace-context`);
-  if (!ctxResp.ok) return "";
-  const ctx = await ctxResp.json() as { writable_directory?: string; directory?: string };
-  return (ctx.writable_directory || ctx.directory || "").replace(/^\/+|\/+$/g, "");
+  if (!ctxResp.ok) return { directory: "" };
+  const ctx = await ctxResp.json() as { writable_directory?: string; directory?: string; session_id?: string };
+  return {
+    directory: (ctx.writable_directory || ctx.directory || "").replace(/^\/+|\/+$/g, ""),
+    sessionId: ctx.session_id,
+  };
 }
 
-async function ensureSandboxDir(sandboxId: string, relDir: string) {
+async function ensureSandboxDir(sandboxId: string, relDir: string, sessionId?: string) {
   const parts = relDir.split("/").filter(Boolean);
   let cur = "";
   for (const part of parts) {
     cur = cur ? `${cur}/${part}` : part;
     const resp = await fetch(
       `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(cur)}&directory=true`,
-      { method: "POST" },
+      { method: "POST", headers: sandboxSessionHeaders(sessionId) },
     );
     if (!resp.ok && resp.status !== 409) {
       const txt = await resp.text().catch(() => "");
@@ -214,59 +442,140 @@ async function ensureSandboxDir(sandboxId: string, relDir: string) {
   }
 }
 
+function parseDagQuestionKey(questionId: string): { kind: "dag" | "debug" | "pilot" | "other"; repo: string; commitNum: number | null } {
+  const dagMatch = /^DAG_(.+)_C(\d+)$/i.exec(questionId);
+  if (dagMatch) return { kind: "dag", repo: dagMatch[1].toLowerCase(), commitNum: Number(dagMatch[2]) };
+  const dbgMatch = /^DBG_(.+?)(?:_debug_|$)/i.exec(questionId);
+  if (dbgMatch) return { kind: "debug", repo: dbgMatch[1].toLowerCase(), commitNum: null };
+  const pilotMatch = /^PILOT_(.+)_C(\d+)(?:_|$)/i.exec(questionId);
+  if (pilotMatch) return { kind: "pilot", repo: pilotMatch[1].toLowerCase(), commitNum: Number(pilotMatch[2]) };
+  return { kind: "other", repo: "", commitNum: null };
+}
+
+function recommendWorkspaceMode(
+  prevQuestionId: string,
+  nextQuestionId: string,
+): { mode: SandboxWorkspaceMode; reason: string } {
+  if (!nextQuestionId) {
+    return { mode: "isolated", reason: "Clean Sandbox before starting a task." };
+  }
+  if (prevQuestionId && prevQuestionId === nextQuestionId) {
+    return { mode: "isolated", reason: "Re-running the same question — cleaning Sandbox for a fresh attempt." };
+  }
+  const next = parseDagQuestionKey(nextQuestionId);
+  if (next.kind === "debug") {
+    return { mode: "isolated", reason: "Debug branch — cleaning Sandbox before staging starter files." };
+  }
+  if (prevQuestionId) {
+    const prev = parseDagQuestionKey(prevQuestionId);
+    if (
+      prev.kind === "dag" &&
+      next.kind === "dag" &&
+      prev.repo === next.repo &&
+      prev.commitNum !== null &&
+      next.commitNum !== null &&
+      next.commitNum > prev.commitNum
+    ) {
+      return {
+        mode: "continue_dag",
+        reason: `Downstream commit in the same DAG (C${prev.commitNum} → C${next.commitNum}) — keeping upstream Sandbox outputs.`,
+      };
+    }
+  }
+  return { mode: "isolated", reason: "Independent or new-DAG task — cleaning Sandbox before staging inputs." };
+}
+
+async function clearSandboxWorkspace(
+  sandboxId: string,
+  workspace: SandboxWorkspace,
+): Promise<number> {
+  const { directory: dirPrefix, sessionId } = workspace;
+  const headers = sandboxSessionHeaders(sessionId);
+  const listUrl = `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?operation=list&root=workspace&path=${encodeURIComponent(dirPrefix)}`;
+  const resp = await fetch(listUrl, { headers });
+  if (resp.status === 404 || resp.status === 422) return 0;
+  if (!resp.ok) {
+    const msg = await resp.text().catch(() => resp.statusText);
+    throw new Error(`Failed to list Sandbox directory before cleanup (${resp.status}): ${msg}`);
+  }
+  const payload = await resp.json() as { entries?: SandboxEntry[] };
+  let removed = 0;
+  for (const entry of payload.entries ?? []) {
+    if (entry.blocked || !entry.path) continue;
+    // Never attempt to delete the workspace root itself
+    if (entry.path === dirPrefix) continue;
+    const del = await fetch(
+      `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(entry.path)}`,
+      { method: "DELETE", headers },
+    );
+    if (!del.ok && del.status !== 404 && del.status !== 422) {
+      const msg = await del.text().catch(() => del.statusText);
+      throw new Error(`Failed to clear "${entry.name}" from Sandbox (${del.status}): ${msg}`);
+    }
+    if (del.ok) removed += 1;
+  }
+  return removed;
+}
+
 async function stageDataFilesIntoSandbox(
   sandboxId: string,
-  dirPrefix: string,
+  workspace: SandboxWorkspace,
   files: ExportedDataFile[],
-): Promise<string[]> {
-  if (dirPrefix) await ensureSandboxDir(sandboxId, dirPrefix);
-  const staged: string[] = [];
+  mode: SandboxWorkspaceMode,
+): Promise<{ stagedData: string[]; stagedStarter: string[] }> {
+  const { directory: dirPrefix, sessionId } = workspace;
+  if (dirPrefix) await ensureSandboxDir(sandboxId, dirPrefix, sessionId);
+  const stagedData: string[] = [];
+  const stagedStarter: string[] = [];
   for (const file of files) {
+    const kind = file.kind ?? "data";
+    // In Continue DAG mode, keep upstream agent outputs instead of overwriting with starter snapshots
+    if (mode === "continue_dag" && kind === "starter") continue;
     const cleanRel = file.path.replace(/^\/+/, "");
     const targetPath = dirPrefix ? `${dirPrefix}/${cleanRel}` : cleanRel;
     const parent = targetPath.includes("/") ? targetPath.slice(0, targetPath.lastIndexOf("/")) : "";
-    if (parent) await ensureSandboxDir(sandboxId, parent);
+    if (parent) await ensureSandboxDir(sandboxId, parent, sessionId);
     // Delete prior copy if re-staging the same benchmark question
     await fetch(
       `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(targetPath)}`,
-      { method: "DELETE" },
+      { method: "DELETE", headers: sandboxSessionHeaders(sessionId) },
     ).catch(() => undefined);
     const bytes = base64ToBytes(file.content_base64);
     const up = await fetch(
       `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(targetPath)}`,
-      { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: bytes },
+      { method: "POST", headers: { ...sandboxSessionHeaders(sessionId), "Content-Type": "application/octet-stream" }, body: bytes },
     );
     if (!up.ok) {
       const msg = await up.text().catch(() => up.statusText);
       throw new Error(`Failed to upload ${cleanRel} into Sandbox (${up.status}): ${msg}`);
     }
-    staged.push(cleanRel);
+    if (kind === "starter") {
+      stagedStarter.push(cleanRel);
+    } else {
+      stagedData.push(cleanRel);
+    }
   }
-  return staged;
+  return { stagedData, stagedStarter };
 }
 
 async function collectSubmissionFromSandbox(
   sandboxId: string,
-  dirPrefix: string,
+  workspace: SandboxWorkspace,
   stagedDataPaths: Set<string>,
 ): Promise<Record<string, string>> {
+  const { directory: dirPrefix, sessionId } = workspace;
   const binaryFiles: Record<string, string> = Object.create(null);
 
   async function walk(curPath: string, depth: number) {
     if (depth > 8) return;
     const url = `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?operation=list&root=workspace&path=${encodeURIComponent(curPath)}`;
-    const resp = await fetch(url);
+    const resp = await fetch(url, { headers: sandboxSessionHeaders(sessionId) });
     if (!resp.ok) throw new Error(`Failed to list Sandbox directory "${curPath}" (${resp.status})`);
     const payload = await resp.json() as { entries?: SandboxEntry[] };
     for (const entry of payload.entries ?? []) {
       if (entry.blocked) continue;
       if (entry.directory) {
         if (SKIP_DIRS.has(entry.name)) continue;
-        // Skip top-level data/ folder containing pre-staged inputs
-        const relDir = dirPrefix && entry.path.startsWith(dirPrefix + "/")
-          ? entry.path.slice(dirPrefix.length + 1)
-          : entry.path;
-        if (relDir === "data") continue;
         await walk(entry.path, depth + 1);
         continue;
       }
@@ -275,9 +584,9 @@ async function collectSubmissionFromSandbox(
       const rel = dirPrefix && entry.path.startsWith(dirPrefix + "/")
         ? entry.path.slice(dirPrefix.length + 1)
         : entry.path;
-      if (!rel || rel.startsWith("data/") || stagedDataPaths.has(rel)) continue;
+      if (!rel || stagedDataPaths.has(rel)) continue;
       const dlUrl = `/api/sandboxes/${encodeURIComponent(sandboxId)}/files?operation=download&root=workspace&path=${encodeURIComponent(entry.path)}`;
-      const dl = await fetch(dlUrl);
+      const dl = await fetch(dlUrl, { headers: sandboxSessionHeaders(sessionId) });
       if (!dl.ok) continue;
       const buf = new Uint8Array(await dl.arrayBuffer());
       binaryFiles[rel] = bytesToBase64(buf);
@@ -399,6 +708,7 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
   const [questions, setQuestions] = useState<Question[]>();
   const [selected, setSelected] = useState("");
   const [question, setQuestion] = useState<QuestionDetail>();
+  const [workspaceModeOverride, setWorkspaceModeOverride] = useState<{ qid: string; mode: SandboxWorkspaceMode } | null>(null);
   const connectedAgents = useConnectedCards(card.id, {
     direction: "incoming",
     relationshipPrefix: "mat.agent_bench.",
@@ -428,6 +738,24 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
+  const persistedBatch = useRef<PersistedBatchState | null>(null);
+  if (persistedBatch.current === null) {
+    persistedBatch.current = loadPersistedBatchState(card.id);
+  }
+  const [batchSelectedIds, setBatchSelectedIds] = useState<string[]>(() => persistedBatch.current?.selectedIds ?? []);
+  const [batchWorkspacePolicy, setBatchWorkspacePolicy] = useState<"isolated" | "smart_dag">(() => persistedBatch.current?.workspacePolicy ?? "isolated");
+  const [batchAutoApprove, setBatchAutoApprove] = useState<boolean>(() => persistedBatch.current?.autoApprove ?? true);
+  const [batchOnFailure, setBatchOnFailure] = useState<"continue" | "stop">(() => persistedBatch.current?.onFailure ?? "continue");
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchItems, setBatchItems] = useState<BatchQueueItem[]>(() => persistedBatch.current?.items ?? []);
+  const [trackedRunId, setTrackedRunId] = useState<string>(() => persistedBatch.current?.activeRunId ?? "");
+  const [detachedBatchNotice, setDetachedBatchNotice] = useState("");
+  const activeBatchMetaRef = useRef<{ questionId?: string; runId?: string; stage?: BatchItemState }>({
+    questionId: persistedBatch.current?.activeQuestionId,
+    runId: persistedBatch.current?.activeRunId,
+    stage: persistedBatch.current?.activeStage,
+  });
+  const batchAbortRef = useRef(false);
   const busy = useRef(false);
   const appRef = useRef<HTMLDivElement>(null);
   const [isNarrow, setIsNarrow] = useState(true);
@@ -561,6 +889,83 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
   }, [tab, activeAgent?.id, revision]);
 
   useEffect(() => {
+    savePersistedBatchState(card.id, {
+      selectedIds: batchSelectedIds,
+      items: batchItems,
+      workspacePolicy: batchWorkspacePolicy,
+      autoApprove: batchAutoApprove,
+      onFailure: batchOnFailure,
+      activeQuestionId: activeBatchMetaRef.current.questionId,
+      activeRunId: activeBatchMetaRef.current.runId,
+      activeStage: activeBatchMetaRef.current.stage,
+      wasRunning: batchRunning,
+      updatedAt: Date.now(),
+    });
+  }, [card.id, batchSelectedIds, batchItems, batchWorkspacePolicy, batchAutoApprove, batchOnFailure, batchRunning]);
+
+  useEffect(() => {
+    const restored = persistedBatch.current;
+    if (!restored?.wasRunning || !restored.activeRunId || batchRunning) return;
+    const targetRunId = restored.activeRunId;
+    const targetQid = restored.activeQuestionId;
+    let active = true;
+    let timer: number | undefined;
+    const syncDetached = async () => {
+      const live = await fetchAgentRunById(targetRunId).catch(() => null);
+      if (!active) return;
+      if (!live) {
+        setDetachedBatchNotice(`Previous batch session was interrupted (run ${targetRunId.slice(0, 8)} not found).`);
+        if (targetQid) {
+          setBatchItems(prev => prev.map(it => (
+            it.questionId === targetQid && ["staging", "running", "approving", "grading"].includes(it.state)
+              ? { ...it, state: "stopped", detail: "Interrupted after reload (run not found)" }
+              : it
+          )));
+        }
+        return;
+      }
+      setLiveRun(live);
+      if (!TERMINAL_RUN_STATUSES.has(live.status)) {
+        setDetachedBatchNotice(
+          `Reconnected to in-flight run ${live.run_id.slice(0, 8)} (${targetQid || "batch task"}): ${live.activity_label}. Queue auto-advance paused after reload.`,
+        );
+        if (targetQid) {
+          setBatchItems(prev => prev.map(it => (
+            it.questionId === targetQid
+              ? { ...it, state: "running", runId: live.run_id, detail: `${live.tool_count} tools · ${live.activity_label}` }
+              : it
+          )));
+        }
+        timer = window.setTimeout(() => { void syncDetached(); }, 2500);
+      } else {
+        setDetachedBatchNotice(
+          `Detached run ${live.run_id.slice(0, 8)} (${targetQid || "batch task"}) finished with status=${live.status}. You can click "Grade from Sandbox" or re-run the queue.`,
+        );
+        if (targetQid) {
+          setBatchItems(prev => prev.map(it => (
+            it.questionId === targetQid && ["staging", "running", "approving", "grading"].includes(it.state)
+              ? {
+                ...it,
+                state: live.status === "succeeded" ? "stopped" : "error",
+                runId: live.run_id,
+                detail: live.status === "succeeded"
+                  ? "Finished after reload — click Grade from Sandbox"
+                  : (live.error || `Ended with status=${live.status}`),
+              }
+              : it
+          )));
+        }
+        activeBatchMetaRef.current = {};
+      }
+    };
+    void syncDetached();
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [card.id]);
+
+  useEffect(() => {
     if (tab !== "Evaluate" || !activeAgent) {
       setLiveRun(null);
       return;
@@ -568,10 +973,13 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
     let active = true;
     let timer: number | undefined;
     const poll = () => {
-      fetchLatestAgentRun(activeAgent.id).then(run => {
+      const fetcher = trackedRunId
+        ? fetchAgentRunById(trackedRunId).then(r => r ?? fetchLatestAgentRun(activeAgent.id))
+        : fetchLatestAgentRun(activeAgent.id);
+      fetcher.then(run => {
         if (!active) return;
         setLiveRun(run);
-        if (run && (run.status === "running" || run.status === "waiting")) {
+        if (run && !TERMINAL_RUN_STATUSES.has(run.status)) {
           timer = window.setTimeout(poll, 2500);
         }
       }).catch(() => undefined);
@@ -581,18 +989,24 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
       active = false;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [tab, activeAgent?.id, revision]);
+  }, [tab, activeAgent?.id, trackedRunId, revision]);
 
   function approveAgentPlan() {
-    if (!activeAgent || typeof host.runAgent !== "function") return;
+    if (!activeAgent) return;
     void change(async () => {
-      await host.runAgent!(
+      const workspace = activeSandbox ? await ensureSandboxReady(activeSandbox.id).catch(() => null) : null;
+      await waitUntilAgentIdle(activeAgent.id, 15_000);
+      const startedRunId = await dispatchAgentRun(
         activeAgent.id,
         "Approved. Proceed to execute all planned steps in the Sandbox now and generate the required output files.",
         false,
+        workspace?.sessionId,
       );
+      setTrackedRunId(startedRunId);
       setDispatchedAgentId(activeAgent.id);
-      setStatus(`Sent plan approval to ${activeAgent.name}.`);
+      const started = await fetchAgentRunById(startedRunId);
+      if (started) setLiveRun(started);
+      setStatus(`Sent plan approval to ${activeAgent.name} (run ${startedRunId.slice(0, 8)}).`);
     });
   }
 
@@ -616,32 +1030,99 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
     });
   }
 
+  const recommendedWorkspace = recommendWorkspaceMode(lastCleanQuestionId, effectiveQuestionId);
+  const workspaceMode: SandboxWorkspaceMode =
+    workspaceModeOverride?.qid === effectiveQuestionId
+      ? workspaceModeOverride.mode
+      : recommendedWorkspace.mode;
+
+  async function prepareQuestionInSandbox(
+    qid: string,
+    modeUsed: SandboxWorkspaceMode,
+  ): Promise<{ stagedData: string[]; stagedStarter: string[]; cleared: number; sessionId?: string }> {
+    let stagedData: string[] = [];
+    let stagedStarter: string[] = [];
+    let cleared = 0;
+    let sessionId: string | undefined;
+    if (activeSandbox) {
+      const workspace = await ensureSandboxReady(activeSandbox.id);
+      sessionId = workspace.sessionId;
+      if (modeUsed === "isolated") {
+        cleared = await clearSandboxWorkspace(activeSandbox.id, workspace);
+      }
+      const dataPack = await host.resourceAction("export_data_files", { question_id: qid }) as {
+        question_id: string; files: ExportedDataFile[];
+      };
+      if (dataPack.files.length) {
+        const staged = await stageDataFilesIntoSandbox(activeSandbox.id, workspace, dataPack.files, modeUsed);
+        stagedData = staged.stagedData;
+        stagedStarter = staged.stagedStarter;
+      }
+    }
+    setStagedDataPaths(stagedData);
+    setLastCleanQuestionId(qid);
+    return { stagedData, stagedStarter, cleared, sessionId };
+  }
+
+  async function gradeQuestionFromSandbox(qid: string, knownStagedData?: string[]): Promise<Report> {
+    if (!activeAgent || !activeSandbox) {
+      throw new Error("An active Agent and Sandbox are required to collect and grade outputs.");
+    }
+    const workspace = await ensureSandboxReady(activeSandbox.id);
+    const skipInputs = new Set(knownStagedData ?? stagedDataPaths);
+    if (!skipInputs.size) {
+      const exportedData = await host.resourceAction("export_data_files", {
+        question_id: qid,
+      }).catch(() => null) as { files?: ExportedDataFile[] } | null;
+      for (const f of exportedData?.files ?? []) {
+        if (f.kind !== "starter" && f.path) skipInputs.add(f.path);
+      }
+    }
+    const collected = await collectSubmissionFromSandbox(
+      activeSandbox.id,
+      workspace,
+      skipInputs,
+    );
+    const count = Object.keys(collected).length;
+    if (!count) {
+      throw new Error(`No generated files found in ${activeSandbox.name} (excluding pre-staged input files). Wait for ${activeAgent.name} to finish writing outputs first.`);
+    }
+    const result = await host.resourceAction("submit_and_grade", {
+      question_id: qid,
+      agent_name: activeAgent.name,
+      model_name: activeAgentModel || "oaw:default",
+      answer: `Collected ${count} workspace file(s) from ${activeSandbox.name} after blind evaluation of ${activeAgent.name}.`,
+      binary_files: collected,
+    });
+    return result as Report;
+  }
+
   function startCleanSandboxEvaluation() {
-    if (!activeAgent || !effectiveQuestionId || typeof host.runAgent !== "function") return;
+    if (!activeAgent || !effectiveQuestionId) return;
     void change(async () => {
       setReport(undefined);
-      let staged: string[] = [];
-      if (activeSandbox) {
-        const dirPrefix = await ensureSandboxReady(activeSandbox.id);
-        const dataPack = await host.resourceAction("export_data_files", { question_id: effectiveQuestionId }) as {
-          question_id: string; files: ExportedDataFile[];
-        };
-        if (dataPack.files.length) {
-          staged = await stageDataFilesIntoSandbox(activeSandbox.id, dirPrefix, dataPack.files);
-        }
-      }
-      setStagedDataPaths(staged);
-      setLastCleanQuestionId(effectiveQuestionId);
+      const modeUsed = workspaceMode;
+      const { stagedData, stagedStarter, cleared, sessionId } = await prepareQuestionInSandbox(effectiveQuestionId, modeUsed);
       const exported = await host.resourceAction("export_prompt", {
         question_id: effectiveQuestionId,
         mode: "clean",
       }) as { prompt_markdown: string };
-      await host.runAgent!(activeAgent.id, exported.prompt_markdown, false);
+      await waitUntilAgentIdle(activeAgent.id, 15_000);
+      const startedRunId = await dispatchAgentRun(activeAgent.id, exported.prompt_markdown, false, sessionId);
+      setTrackedRunId(startedRunId);
       setDispatchedAgentId(activeAgent.id);
+      const started = await fetchAgentRunById(startedRunId);
+      if (started) setLiveRun(started);
+      const modePrefix = modeUsed === "continue_dag"
+        ? "Continue DAG (kept upstream Sandbox files): "
+        : cleared > 0
+          ? `Isolated (cleared ${cleared} old item(s)): `
+          : "Isolated: ";
+      const starterNote = stagedStarter.length ? ` + ${stagedStarter.length} starter file(s)` : "";
       setStatus(
         activeSandbox
-          ? `Staged ${staged.length} input file(s) into ${activeSandbox.name} and dispatched pure task prompt to ${activeAgent.name}. Once finished, click "Collect from Sandbox & Grade".`
-          : `Dispatched pure task prompt to ${activeAgent.name} (no Sandbox attached to stage data files).`,
+          ? `${modePrefix}Staged ${stagedData.length} input file(s)${starterNote} into ${activeSandbox.name} and dispatched pure task prompt to ${activeAgent.name} (run ${startedRunId.slice(0, 8)}). Once finished, click "Grade from Sandbox".`
+          : `Dispatched pure task prompt to ${activeAgent.name} (run ${startedRunId.slice(0, 8)}; no Sandbox attached to stage data files).`,
       );
     });
   }
@@ -651,27 +1132,262 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
     if (!activeAgent || !activeSandbox || !qid) return;
     void change(async () => {
       setReport(undefined);
-      const dirPrefix = await ensureSandboxReady(activeSandbox.id);
-      const collected = await collectSubmissionFromSandbox(
-        activeSandbox.id,
-        dirPrefix,
-        new Set(stagedDataPaths),
-      );
-      const count = Object.keys(collected).length;
-      if (!count) {
-        throw new Error(`No generated files found in ${activeSandbox.name} (excluding data/). Wait for ${activeAgent.name} to finish writing outputs first.`);
-      }
-      const result = await host.resourceAction("submit_and_grade", {
-        question_id: qid,
-        agent_name: activeAgent.name,
-        model_name: activeAgentModel || "oaw:default",
-        answer: `Collected ${count} workspace file(s) from ${activeSandbox.name} after blind evaluation of ${activeAgent.name}.`,
-        binary_files: collected,
-      });
-      const graded = result as Report;
+      const graded = await gradeQuestionFromSandbox(qid);
       setReport(graded);
       setOffset(0);
       setStatus(`Graded ${qid} from ${activeSandbox.name}: ${percent(graded.score)} (${graded.passed_count}/${graded.total_count} checks passed).`);
+    });
+  }
+
+  async function waitUntilAgentIdle(agentId: string, timeoutMs = 15_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const resp = await fetch(`/api/agents/${encodeURIComponent(agentId)}`).catch(() => null);
+      if (resp?.ok) {
+        const info = await resp.json().catch(() => null) as { status?: string; active_run_id?: string | null } | null;
+        if (info && info.status !== "running" && !info.active_run_id) return;
+      }
+      await sleepMs(600);
+    }
+  }
+
+  async function cancelAgentRunAndWait(agentId: string, runId: string): Promise<void> {
+    if (runId) {
+      await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }).catch(() => undefined);
+    }
+    await waitUntilAgentIdle(agentId, 15_000);
+  }
+
+  async function waitForRunCompletion(
+    agentId: string,
+    targetRunId: string,
+    onProgress?: (live: LiveAgentRun) => void,
+    timeoutMs = 30 * 60 * 1000,
+  ): Promise<LiveAgentRun> {
+    if (!targetRunId) {
+      throw new Error("Missing run_id for Agent execution; refusing to wait blindly.");
+    }
+    const deadline = Date.now() + timeoutMs;
+    let missingPolls = 0;
+    while (Date.now() < deadline) {
+      if (batchAbortRef.current) {
+        await cancelAgentRunAndWait(agentId, targetRunId);
+        throw new Error("Batch queue stopped by user.");
+      }
+      const live = await fetchAgentRunById(targetRunId).catch(() => null);
+      if (!live) {
+        missingPolls += 1;
+        if (missingPolls >= 5) {
+          throw new Error(`Run ${targetRunId.slice(0, 8)} could not be queried after ${missingPolls} attempts.`);
+        }
+      } else {
+        missingPolls = 0;
+        setLiveRun(live);
+        onProgress?.(live);
+        if (TERMINAL_RUN_STATUSES.has(live.status)) {
+          return live;
+        }
+      }
+      await sleepMs(2000);
+    }
+    await cancelAgentRunAndWait(agentId, targetRunId);
+    throw new Error(`Timed out waiting for ${activeAgent?.name ?? "Agent"} run ${targetRunId.slice(0, 8)} to complete (cancelled).`);
+  }
+
+  function updateBatchItem(qid: string, patch: Partial<BatchQueueItem>) {
+    setBatchItems(prev => prev.map(item => (item.questionId === qid ? { ...item, ...patch } : item)));
+  }
+
+  function toggleBatchSelection(qid: string) {
+    setBatchSelectedIds(prev => (prev.includes(qid) ? prev.filter(id => id !== qid) : [...prev, qid]));
+  }
+
+  function selectBatchPreset(preset: "all" | "aimd" | "alignn" | "unpassed" | "clear") {
+    if (!questions?.length || preset === "clear") {
+      setBatchSelectedIds([]);
+      return;
+    }
+    if (preset === "all") {
+      setBatchSelectedIds(questions.map(q => q.id));
+      return;
+    }
+    if (preset === "aimd") {
+      setBatchSelectedIds(questions.filter(q => q.id.includes("aimd-variance-2018")).map(q => q.id));
+      return;
+    }
+    if (preset === "alignn") {
+      setBatchSelectedIds(questions.filter(q => q.id.includes("alignn-2021-property-prediction")).map(q => q.id));
+      return;
+    }
+    if (preset === "unpassed") {
+      void (async () => {
+        const latestByQ = new Map<string, Run>();
+        const res = await host.resourceAction("list_runs", { limit: 500, offset: 0 }).catch(() => null) as { runs?: Run[] } | null;
+        for (const r of res?.runs ?? []) {
+          if (!latestByQ.has(r.question_id)) latestByQ.set(r.question_id, r);
+        }
+        setBatchSelectedIds(
+          questions.filter(q => !latestByQ.get(q.id)?.passed).map(q => q.id),
+        );
+      })();
+    }
+  }
+
+  function stopBatchQueue() {
+    batchAbortRef.current = true;
+    setStatus("Stopping batch queue after current check…");
+  }
+
+  function startBatchQueue() {
+    if (!activeAgent || !activeSandbox || !batchSelectedIds.length) return;
+    const byId = new Map((questions ?? []).map(q => [q.id, q]));
+    const queue = batchSelectedIds
+      .map(id => byId.get(id))
+      .filter((q): q is Question => Boolean(q));
+    if (!queue.length) return;
+
+    batchAbortRef.current = false;
+    setDetachedBatchNotice("");
+    setBatchRunning(true);
+    setBatchItems(queue.map(q => ({ questionId: q.id, title: q.title, state: "pending" })));
+
+    void change(async () => {
+      let prevQid = "";
+      let completed = 0;
+      let passed = 0;
+      try {
+        for (let idx = 0; idx < queue.length; idx++) {
+          const item = queue[idx];
+          const qid = item.id;
+          if (batchAbortRef.current) {
+            updateBatchItem(qid, { state: "stopped", detail: "Cancelled before start" });
+            continue;
+          }
+          const t0 = Date.now();
+          try {
+            activeBatchMetaRef.current = { questionId: qid, stage: "staging" };
+            updateBatchItem(qid, { state: "staging", detail: "Preparing Sandbox..." });
+            const modeUsed: SandboxWorkspaceMode = batchWorkspacePolicy === "smart_dag"
+              ? recommendWorkspaceMode(prevQid, qid).mode
+              : "isolated";
+            const { stagedData, sessionId } = await prepareQuestionInSandbox(qid, modeUsed);
+
+            const exported = await host.resourceAction("export_prompt", {
+              question_id: qid,
+              mode: "clean",
+            }) as { prompt_markdown: string };
+
+            // Snapshot historical plan node IDs BEFORE starting this task so old retained plan
+            // snapshots from previous runs never trigger bogus auto-approvals.
+            const preRun = await fetchLatestAgentRun(activeAgent.id).catch(() => null);
+            const seenPlanIds = new Set((preRun?.plan_nodes ?? []).map(n => n.id));
+
+            updateBatchItem(qid, { state: "running", detail: `Starting ${activeAgent.name} (${idx + 1}/${queue.length})...` });
+            setStatus(`Batch [${idx + 1}/${queue.length}]: Running ${qid}...`);
+            await waitUntilAgentIdle(activeAgent.id, 15_000);
+            const startedRunId = await dispatchAgentRun(activeAgent.id, exported.prompt_markdown, false, sessionId);
+            setTrackedRunId(startedRunId);
+            setDispatchedAgentId(activeAgent.id);
+            activeBatchMetaRef.current = { questionId: qid, runId: startedRunId, stage: "running" };
+            updateBatchItem(qid, {
+              state: "running",
+              runId: startedRunId,
+              detail: `Run ${startedRunId.slice(0, 8)} started…`,
+            });
+
+            let run = await waitForRunCompletion(activeAgent.id, startedRunId, live => {
+              const elapsed = formatElapsedMs(Date.now() - t0);
+              updateBatchItem(qid, {
+                state: "running",
+                runId: live.run_id,
+                durationMs: Date.now() - t0,
+                detail: `${elapsed} · ${live.tool_count} tools · ${live.activity_label}`,
+              });
+            });
+
+            // Auto-approve ONLY when this run genuinely introduced NEW unrealized pending plan
+            // nodes (normal planning mode). Historical plan nodes already in seenPlanIds are ignored.
+            let approvalHops = 0;
+            while (batchAutoApprove && run.status === "succeeded" && run.execution_phase !== "waiting" && approvalHops < 2) {
+              const newPendingPlans = run.plan_nodes.filter(
+                s => !seenPlanIds.has(s.id) && !s.realized_by && (!s.status || s.status === "pending"),
+              );
+              if (!newPendingPlans.length) break;
+              for (const node of newPendingPlans) seenPlanIds.add(node.id);
+              approvalHops += 1;
+              activeBatchMetaRef.current = { questionId: qid, runId: run.run_id, stage: "approving" };
+              updateBatchItem(qid, {
+                state: "approving",
+                runId: run.run_id,
+                detail: `Auto-approving new plan (${newPendingPlans.length} steps)…`,
+              });
+              await waitUntilAgentIdle(activeAgent.id, 15_000);
+              const approvalRunId = await dispatchAgentRun(
+                activeAgent.id,
+                "Approved. Proceed to execute all planned steps in the Sandbox now and generate the required output files.",
+                false,
+                sessionId,
+              );
+              setTrackedRunId(approvalRunId);
+              activeBatchMetaRef.current = { questionId: qid, runId: approvalRunId, stage: "running" };
+              run = await waitForRunCompletion(activeAgent.id, approvalRunId, live => {
+                const elapsed = formatElapsedMs(Date.now() - t0);
+                updateBatchItem(qid, {
+                  state: "running",
+                  runId: live.run_id,
+                  durationMs: Date.now() - t0,
+                  detail: `${elapsed} · ${live.tool_count} tools · ${live.activity_label}`,
+                });
+              });
+            }
+
+            if (run.status !== "succeeded") {
+              throw new Error(run.error || `Agent finished with status=${run.status}`);
+            }
+            if (run.execution_phase === "waiting") {
+              throw new Error(`Agent run ${run.run_id.slice(0, 8)} paused waiting for an external background job.`);
+            }
+
+            activeBatchMetaRef.current = { questionId: qid, runId: run.run_id, stage: "grading" };
+            updateBatchItem(qid, { state: "grading", runId: run.run_id, detail: "Collecting & grading..." });
+            const graded = await gradeQuestionFromSandbox(qid, stagedData);
+            setReport(graded);
+            setOffset(0);
+            completed += 1;
+            if (graded.passed) passed += 1;
+            prevQid = qid;
+            updateBatchItem(qid, {
+              state: graded.passed ? "passed" : "failed",
+              score: graded.score,
+              passedCount: graded.passed_count,
+              totalCount: graded.total_count,
+              runId: run.run_id,
+              durationMs: Date.now() - t0,
+              detail: `${graded.passed_count}/${graded.total_count} checks passed`,
+            });
+            setRevision(r => r + 1);
+            benchChanges.dispatchEvent(new Event(card.id));
+          } catch (itemErr) {
+            const msg = errorMessage(itemErr);
+            const aborted = batchAbortRef.current && msg.includes("stopped by user");
+            updateBatchItem(qid, {
+              state: aborted ? "stopped" : "error",
+              durationMs: Date.now() - t0,
+              detail: msg,
+            });
+            if (aborted || batchOnFailure === "stop") {
+              for (let rem = idx + 1; rem < queue.length; rem++) {
+                updateBatchItem(queue[rem].id, { state: "stopped", detail: aborted ? "Cancelled" : "Stopped on previous error" });
+              }
+              break;
+            }
+          }
+        }
+        setStatus(`Batch finished: ${completed}/${queue.length} graded, ${passed} passed.`);
+      } finally {
+        activeBatchMetaRef.current = {};
+        setBatchRunning(false);
+      }
     });
   }
 
@@ -823,9 +1539,22 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
               {!questions?.length && <option value="">No hosted questions</option>}
               {questions?.map(item => <option key={item.id} value={item.id}>{item.title} · {item.id}</option>)}
             </select></label>
+            {activeSandbox && (
+              <label>Sandbox Workspace Mode
+                <select value={workspaceMode} disabled={working}
+                  onChange={event => setWorkspaceModeOverride({
+                    qid: effectiveQuestionId,
+                    mode: event.target.value as SandboxWorkspaceMode,
+                  })}>
+                  <option value="isolated">Clean Sandbox (Isolated — clear old files, stage data &amp; starter)</option>
+                  <option value="continue_dag">Keep Sandbox (Continue DAG — preserve upstream outputs)</option>
+                </select>
+                <small>{recommendedWorkspace.reason}</small>
+              </label>
+            )}
             <div className="mab-actions">
               <button type="button" className="mab-primary"
-                disabled={working || !activeAgent || !effectiveQuestionId || typeof host.runAgent !== "function"}
+                disabled={working || !activeAgent || !effectiveQuestionId}
                 onClick={startCleanSandboxEvaluation}>
                 {working ? "Working…" : "Start Evaluation"}
               </button>
@@ -840,15 +1569,26 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
                 <header>
                   <strong>Latest Run: {liveRun.run_id.slice(0, 8)}</strong>
                   <span className={liveRun.status === "failed" ? "mab-fail" : liveRun.status === "succeeded" ? "mab-pass" : ""}>
-                    {liveRun.status}
+                    {liveRun.status}{liveRun.execution_phase === "waiting" ? " (waiting)" : ""}
                   </span>
                   <span>{liveRun.tool_count} tool calls</span>
+                  {liveRun.created_at && (
+                    <small>
+                      {formatElapsedMs(
+                        (liveRun.finished_at ? Date.parse(liveRun.finished_at) : Date.now()) - Date.parse(liveRun.created_at),
+                      )}
+                    </small>
+                  )}
                   <button type="button" className="mab-refresh" onClick={() => setRevision(r => r + 1)}>Refresh</button>
                 </header>
+                <p className="mab-status" role="status">
+                  <strong>Activity:</strong> {liveRun.activity_label}
+                  {liveRun.updated_at ? ` · updated ${new Date(liveRun.updated_at).toLocaleTimeString()}` : ""}
+                </p>
                 {liveRun.error && <p className="mab-error" role="alert">{liveRun.error}</p>}
                 {!!liveRun.plan_nodes.length && (
-                  <>
-                    <h4>Execution Plan ({liveRun.plan_nodes.length} steps)</h4>
+                  <details>
+                    <summary>Plan snapshot ({liveRun.plan_nodes.length} steps · historical/declared)</summary>
                     <ul className="mab-checks">
                       {liveRun.plan_nodes.map(step => (
                         <li key={step.id}>
@@ -857,17 +1597,116 @@ function BenchWorkspace({ host, card }: PluginViewProps) {
                         </li>
                       ))}
                     </ul>
-                    {liveRun.status === "succeeded" && liveRun.plan_nodes.some(s => s.status === "pending") && (
+                    {liveRun.status === "succeeded" && (
                       <div className="mab-actions">
-                        <button type="button" className="mab-primary" disabled={working} onClick={approveAgentPlan}>
-                          Approve &amp; Continue
+                        <button type="button" className="mab-refresh" disabled={working} onClick={approveAgentPlan}>
+                          Send Manual Approval
                         </button>
                       </div>
                     )}
-                  </>
+                  </details>
                 )}
               </div>
             )}
+            <div className="mab-batch" aria-label="Sequential Batch Queue">
+              <header>
+                <strong>Sequential Batch Queue ({batchSelectedIds.length} selected)</strong>
+                <div className="mab-actions">
+                  <button type="button" className="mab-refresh" disabled={working || !questions?.length} onClick={() => selectBatchPreset("all")}>All</button>
+                  <button type="button" className="mab-refresh" disabled={working || !questions?.length} onClick={() => selectBatchPreset("aimd")}>AIMD</button>
+                  <button type="button" className="mab-refresh" disabled={working || !questions?.length} onClick={() => selectBatchPreset("alignn")}>ALIGNN</button>
+                  <button type="button" className="mab-refresh" disabled={working || !questions?.length} onClick={() => selectBatchPreset("unpassed")}>Untested/Failed</button>
+                  <button type="button" className="mab-refresh" disabled={working || !batchSelectedIds.length} onClick={() => selectBatchPreset("clear")}>Clear</button>
+                </div>
+              </header>
+              {detachedBatchNotice && <p className="mab-status" role="status">{detachedBatchNotice}</p>}
+              <div className="mab-batch-list">
+                {!questions?.length && <small>No hosted questions</small>}
+                {questions?.map(q => (
+                  <label key={q.id} className="mab-batch-item">
+                    <input
+                      type="checkbox"
+                      checked={batchSelectedIds.includes(q.id)}
+                      disabled={working}
+                      onChange={() => toggleBatchSelection(q.id)}
+                    />
+                    <span>{q.id} <small>— {q.title}</small></span>
+                  </label>
+                ))}
+              </div>
+              <div className="mab-batch-options">
+                <label>
+                  Sandbox:
+                  <select value={batchWorkspacePolicy} disabled={working} onChange={e => setBatchWorkspacePolicy(e.target.value as "isolated" | "smart_dag")}>
+                    <option value="isolated">Clean Isolated per Task</option>
+                    <option value="smart_dag">Smart DAG (C1→C2→C4)</option>
+                  </select>
+                </label>
+                <label>
+                  On Failure:
+                  <select value={batchOnFailure} disabled={working} onChange={e => setBatchOnFailure(e.target.value as "continue" | "stop")}>
+                    <option value="continue">Continue Next</option>
+                    <option value="stop">Stop Queue</option>
+                  </select>
+                </label>
+                <label>
+                  <input type="checkbox" checked={batchAutoApprove} disabled={working} onChange={e => setBatchAutoApprove(e.target.checked)} />
+                  Auto-approve new execution plans
+                </label>
+              </div>
+              <div className="mab-actions">
+                <button
+                  type="button"
+                  className="mab-primary"
+                  disabled={working || !activeAgent || !activeSandbox || !batchSelectedIds.length}
+                  onClick={startBatchQueue}
+                >
+                  {batchRunning ? "Running Batch…" : `Run ${batchSelectedIds.length} Task(s) Sequentially`}
+                </button>
+                {batchRunning && (
+                  <button type="button" className="mab-danger" onClick={stopBatchQueue}>
+                    Stop Queue
+                  </button>
+                )}
+              </div>
+              {!!batchItems.length && (
+                <>
+                  <div className="mab-batch-summary">
+                    <span>Done: {batchItems.filter(i => i.state === "passed" || i.state === "failed" || i.state === "error").length}/{batchItems.length}</span>
+                    <span className="mab-pass">Passed: {batchItems.filter(i => i.state === "passed").length}</span>
+                    {batchItems.some(i => i.score !== undefined) && (
+                      <span>
+                        Avg Score: {percent(
+                          batchItems.filter(i => i.score !== undefined).reduce((s, i) => s + (i.score ?? 0), 0)
+                          / batchItems.filter(i => i.score !== undefined).length,
+                        )}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mab-table-wrap">
+                    <table>
+                      <thead><tr><th>Question</th><th>State</th><th>Score</th><th>Detail</th></tr></thead>
+                      <tbody>
+                        {batchItems.map(item => (
+                          <tr key={item.questionId}>
+                            <td>{item.questionId}</td>
+                            <td className={item.state === "passed" ? "mab-pass" : (item.state === "failed" || item.state === "error") ? "mab-fail" : ""}>
+                              {item.state}
+                            </td>
+                            <td>
+                              {item.score !== undefined
+                                ? `${percent(item.score)} (${item.passedCount}/${item.totalCount})`
+                                : item.durationMs ? `${Math.round(item.durationMs / 1000)}s` : "—"}
+                            </td>
+                            <td><small>{item.detail ?? ""}</small></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         )}
       </section>

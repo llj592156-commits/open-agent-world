@@ -95,3 +95,23 @@
 .mab-advanced > summary { cursor: pointer; font-weight: 500; color: var(--ink-soft); }
 .mab-advanced[open] > summary { margin-bottom: 12px; color: var(--ink); }
 .mab-advanced-body { display: grid; gap: 14px; }
+
+.mab-batch {
+  display: grid; gap: 10px; padding: 12px;
+  border: 1px solid var(--line); border-radius: 9px; background: var(--card-surface);
+}
+.mab-batch > header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; }
+.mab-batch-list {
+  display: grid; gap: 4px; max-height: 190px; overflow: auto;
+  padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface-soft);
+}
+.mab-batch-item {
+  display: flex; align-items: center; gap: 8px; font-size: 12px; cursor: pointer;
+}
+.mab-batch-item input[type="checkbox"] { width: auto; flex: 0 0 auto; }
+.mab-batch-options {
+  display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 12px;
+}
+.mab-batch-options label { display: inline-flex; align-items: center; gap: 6px; }
+.mab-batch-options input[type="checkbox"] { width: auto; }
+.mab-batch-summary { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--ink-soft); }

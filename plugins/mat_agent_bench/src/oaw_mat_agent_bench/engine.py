@@ -19,27 +19,61 @@ import sys
 import threading
 
 _MAT_BENCH_IMPORT_LOCK = threading.Lock()
+_PYTEST_RUNNER_PATCHED = False
+
+
+class _DevNullSubprocessProxy:
+    """Proxy stdlib subprocess so pytest_runner never inherits parent stdin.
+
+    In OAW production/desktop mode on Windows, backend/launcher.py keeps a
+    daemon thread blocked on ReadFile(stdin) to detect parent exit. Child
+    Python processes that inherit that synchronous pipe handle deadlock during
+    startup until TimeoutExpired.
+    """
+
+    def __init__(self, module):
+        self._module = module
+
+    def __getattr__(self, name):
+        return getattr(self._module, name)
+
+    def run(self, *args, **kwargs):
+        if kwargs.get("stdin") is None and kwargs.get("input") is None:
+            kwargs["stdin"] = self._module.DEVNULL
+        return self._module.run(*args, **kwargs)
+
+
+def _patch_pytest_runner_stdin():
+    global _PYTEST_RUNNER_PATCHED
+    if _PYTEST_RUNNER_PATCHED:
+        return
+    from mat_bench.validators import pytest_runner
+
+    if not isinstance(pytest_runner.subprocess, _DevNullSubprocessProxy):
+        pytest_runner.subprocess = _DevNullSubprocessProxy(pytest_runner.subprocess)
+    _PYTEST_RUNNER_PATCHED = True
+
 
 def _ensure_mat_bench_imported():
-    if "mat_bench" in sys.modules:
+    if "mat_bench" in sys.modules and _PYTEST_RUNNER_PATCHED:
         return
     with _MAT_BENCH_IMPORT_LOCK:
-        if "mat_bench" in sys.modules:
-            return
-        # mat_bench.validators.atomworld eagerly tries `from pymatgen...`.
-        # Inside OAW, another pack may expose pymatgen across dozens of wheel
-        # directories, stalling Windows NTFS import for >30s while holding
-        # OAW node locks. Temporarily shield pymatgen during mat_bench import
-        # and restore sys.modules immediately so other packs stay unaffected.
-        shielded = [mod for mod in ("numpy", "pymatgen") if mod not in sys.modules]
-        for mod in shielded:
-            sys.modules[mod] = None  # type: ignore[assignment]
-        try:
-            import mat_bench  # noqa: F401
-        finally:
+        if "mat_bench" not in sys.modules:
+            # mat_bench.validators.atomworld eagerly tries `from pymatgen...`.
+            # Inside OAW, another pack may expose pymatgen across dozens of wheel
+            # directories, stalling Windows NTFS import for >30s while holding
+            # OAW node locks. Temporarily shield pymatgen during mat_bench import
+            # and restore sys.modules immediately so other packs stay unaffected.
+            shielded = [mod for mod in ("numpy", "pymatgen") if mod not in sys.modules]
             for mod in shielded:
-                if sys.modules.get(mod) is None:
-                    sys.modules.pop(mod, None)
+                sys.modules[mod] = None  # type: ignore[assignment]
+            try:
+                import mat_bench  # noqa: F401
+            finally:
+                for mod in shielded:
+                    if sys.modules.get(mod) is None:
+                        sys.modules.pop(mod, None)
+        _patch_pytest_runner_stdin()
 
 def _mat_bench_registry():
     _ensure_mat_bench_imported()
@@ -199,6 +233,22 @@ def _judge_settings(context) -> tuple[str, str, str | None]:
     key = os.environ.get("MAB_JUDGE_API_KEY")
     if not key and context.resolve_secret is not None:
         key = context.resolve_secret(key_ref or "judge_api_key") or context.resolve_secret("MAB_JUDGE_API_KEY")
+    resolver = getattr(context, "resolve_model", None)
+    if resolver is not None and (model.startswith("oaw:") or not key):
+        try:
+            conn = resolver(model)
+        except Exception:
+            conn = None
+        if conn is not None:
+            resolved_model = str(getattr(conn, "model_id", "") or "").removeprefix("openai/")
+            resolved_url = str(getattr(conn, "base_url", "") or "")
+            resolved_key = getattr(conn, "api_key", None) or None
+            if resolved_model:
+                model = resolved_model
+            if not base_url and resolved_url:
+                base_url = resolved_url
+            if not key and resolved_key:
+                key = resolved_key
     return model, base_url, key
 
 
@@ -338,34 +388,44 @@ def export_data_files(context, arguments):
     request = QuestionRequest.model_validate(arguments)
     question = _question(context.storage_path, request.question_id)
     qdir = question.question_dir
-    collected: dict[str, bytes] = {}
+    collected: dict[str, tuple[bytes, str]] = {}
 
-    def _add_file(rel: Path):
-        rel = _relative_path(rel.as_posix())
-        if not rel.parts or rel.parts[0].casefold() == "tests" or rel.as_posix().casefold() == "question.yaml":
+    def _add_file(src_rel: Path, *, target_rel: Path | None = None, kind: str = "data"):
+        src_clean = _relative_path(src_rel.as_posix())
+        dst_clean = _relative_path((target_rel or src_clean).as_posix())
+        if not src_clean.parts or src_clean.parts[0].casefold() == "tests" or src_clean.as_posix().casefold() == "question.yaml":
             return
-        full = _inside(qdir, rel)
+        if not dst_clean.parts or dst_clean.parts[0].casefold() == "tests" or dst_clean.as_posix().casefold() == "question.yaml":
+            return
+        full = _inside(qdir, src_clean)
         if not full.exists() or not full.is_file() or full.is_symlink():
             return
-        collected[rel.as_posix()] = full.read_bytes()
+        collected[dst_clean.as_posix()] = (full.read_bytes(), kind)
+
+    starter_dir = qdir / "starter_workspace"
+    if starter_dir.is_dir():
+        for f in sorted(starter_dir.rglob("*")):
+            if f.is_file() and not f.is_symlink():
+                _add_file(f.relative_to(qdir), target_rel=f.relative_to(starter_dir), kind="starter")
 
     data_dir = qdir / "data"
     if data_dir.is_dir():
         for f in sorted(data_dir.rglob("*")):
             if f.is_file() and not f.is_symlink():
-                _add_file(f.relative_to(qdir))
+                _add_file(f.relative_to(qdir), kind="data")
     for df in question.item.data_files:
-        _add_file(_relative_path(df.path))
+        _add_file(_relative_path(df.path), kind="data")
 
     return {
         "question_id": question.id,
         "files": [
             {
                 "path": rel,
+                "kind": kind,
                 "size_bytes": len(raw),
                 "content_base64": b64encode(raw).decode("ascii"),
             }
-            for rel, raw in sorted(collected.items())
+            for rel, (raw, kind) in sorted(collected.items())
         ],
     }
 
@@ -423,12 +483,18 @@ def import_task_pack(context, arguments):
 
         occupied = {entry.name.casefold() for entry in bank.iterdir()}
         destinations = []
+        imported_ids = []
+        skipped_existing_ids = []
         for question in questions:
             path = _validate_question(question)
             if path.name.casefold() in occupied:
-                raise ConflictError(f"Question already exists: {question.id}")
+                skipped_existing_ids.append(question.id)
+                continue
             occupied.add(path.name.casefold())
             destinations.append((question.question_dir, _inside(bank, path)))
+            imported_ids.append(question.id)
+        if not destinations:
+            raise ConflictError(f"Question already exists: {skipped_existing_ids[0]}")
         moved = []
         try:
             for source, target in destinations:
@@ -438,7 +504,10 @@ def import_task_pack(context, arguments):
             for source, target in reversed(moved):
                 target.rename(source)
             raise
-    return {"imported_question_ids": [question.id for question in questions]}
+    result = {"imported_question_ids": imported_ids}
+    if skipped_existing_ids:
+        result["skipped_existing_ids"] = skipped_existing_ids
+    return result
 
 
 def delete_question(context, arguments):

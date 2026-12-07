@@ -354,11 +354,15 @@ def test_clean_prompt_export_data_files_and_blind_relationship(hosted):
     assert "test_hidden" not in md
     assert clean["clean_prompt_markdown"] == md
 
-    # 2. export_data_files returns only data/ files and never leaks tests/ or question.yaml
+    # 2. export_data_files returns data/ and optional starter_workspace/ files and never leaks tests/ or question.yaml
+    starter_src = qdir / "starter_workspace" / "src"
+    starter_src.mkdir(parents=True, exist_ok=True)
+    (starter_src / "buggy.py").write_text("x = 1\n", encoding="utf-8")
     exported = engine.export_data_files(hosted, {"question_id": qid})
-    paths = [item["path"] for item in exported["files"]]
-    assert "data/sample_input.json" in paths
-    assert all(not p.startswith("tests/") and p != "question.yaml" for p in paths)
+    by_path = {item["path"]: item["kind"] for item in exported["files"]}
+    assert by_path.get("data/sample_input.json") == "data"
+    assert by_path.get("src/buggy.py") == "starter"
+    assert all(not p.startswith("tests/") and p != "question.yaml" for p in by_path)
 
     # 3. export_data_files blocks agent callers (human-only)
     from dataclasses import replace
@@ -372,3 +376,98 @@ def test_clean_prompt_export_data_files_and_blind_relationship(hosted):
     blind = registry.relationship("mat.agent_bench.blind_evaluate")
     assert blind.capabilities == ()
     assert "core.agent" in blind.source_traits
+
+
+def test_pytest_check_does_not_deadlock_with_blocked_stdin_pipe(tmp_path):
+    """Regression test for Windows launcher.py stdin pipe deadlock during pytest grading."""
+    import os
+    import subprocess
+    import sys
+
+    engine._ensure_mat_bench_imported()
+    from mat_bench.validators import pytest_runner
+    assert isinstance(pytest_runner.subprocess, engine._DevNullSubprocessProxy)
+
+    # Spawn a supervised child matching backend/launcher.py: keep stdin PIPE open
+    # while a daemon thread blocks on sys.stdin.readline(), then invoke
+    # oaw_mat_agent_bench's pytest grading path.
+    child_code = r"""
+import json, os, sys, threading, time
+from pathlib import Path
+
+def watch_parent():
+    sys.stdin.readline()
+
+threading.Thread(target=watch_parent, daemon=True).start()
+time.sleep(0.2)
+
+from oaw_mat_agent_bench import engine
+engine._ensure_mat_bench_imported()
+from mat_bench.validators.pytest_runner import run_pytest_check
+
+ws = Path(sys.argv[1])
+qdir = Path(sys.argv[2])
+ok, reason = run_pytest_check(ws, qdir, {"script": "tests/test_ok.py", "nodeid": "test_pass", "timeout_sec": 10})
+print(json.dumps({"ok": ok, "reason": reason}), flush=True)
+"""
+    ws = tmp_path / "ws"
+    qdir = tmp_path / "q"
+    (ws).mkdir()
+    (qdir / "tests").mkdir(parents=True)
+    (qdir / "tests" / "test_ok.py").write_text("def test_pass():\n    assert 1 + 1 == 2\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    plugin_src = str(engine.__file__ and os.path.dirname(os.path.dirname(os.path.abspath(engine.__file__))))
+    existing_pp = [p for p in sys.path if p]
+    env["PYTHONPATH"] = os.pathsep.join([plugin_src, *existing_pp])
+
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(ws), str(qdir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        **kwargs,
+    )
+    try:
+        # Read stdout BEFORE closing stdin so the child's watch_parent stays blocked.
+        line = proc.stdout.readline()
+        assert line, f"Child exited without output; stderr={proc.stderr.read()!r}"
+        payload = json.loads(line)
+        assert payload == {"ok": True, "reason": "pytest passed"}
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=10)
+
+
+def test_judge_settings_resolves_oaw_model_reference(hosted, monkeypatch):
+    from types import SimpleNamespace
+    from oaw_mat_agent_bench import store
+
+    monkeypatch.delenv("MAB_JUDGE_API_KEY", raising=False)
+    store.set_judge_config(
+        hosted.storage_path,
+        {"judge_model": "oaw:model:pro-id", "judge_base_url": "", "judge_api_key": ""},
+    )
+
+    def fake_resolve(ref):
+        assert ref == "oaw:model:pro-id"
+        return SimpleNamespace(
+            model_id="openai/deepseek-v4-pro",
+            base_url="https://example.invalid/v1",
+            api_key="sk-resolved-from-oaw",
+        )
+
+    ctx = SimpleNamespace(
+        storage_path=hosted.storage_path,
+        resolve_secret=lambda _name: None,
+        resolve_model=fake_resolve,
+    )
+    model, base_url, key = engine._judge_settings(ctx)
+    assert model == "deepseek-v4-pro"
+    assert base_url == "https://example.invalid/v1"
+    assert key == "sk-resolved-from-oaw"

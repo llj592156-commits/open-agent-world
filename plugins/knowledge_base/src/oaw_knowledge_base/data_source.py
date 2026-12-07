@@ -1,6 +1,7 @@
 """Expose published graphs, structured records, and Research-as-Repo task packs."""
 from open_agent_world.plugin_api import NodeDataSource, ResourceValidationError
 from . import actions, dag_export
+from .dag_benchmark_compiler import load_compiled_benchmark
 from .entry_schema import expand
 
 
@@ -84,17 +85,25 @@ def schemas(context):
     items = kb.schemas.list(limit=100)
     for schema in items:
         result.extend(datasets(schema))
-    projections = kb.oaw_projections.list(limit=500)
+    projections = kb.oaw_projections.list(include_history=True, limit=500)
+    seen_pairs: set[tuple[str, str]] = set()
     for projection in projections:
         data = projection.get("data")
         if (projection.get("status") != "completed" or not isinstance(data, dict)
                 or not isinstance(data.get("commit_dag"), list) or not data["commit_dag"]):
             continue
+        pair = (str(projection.get("project_id") or ""), str(projection.get("space_id") or ""))
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
         projection_id = projection["id"]
         project_name = projection.get("project_name") or ""
+        compiled = load_compiled_benchmark(getattr(context, "storage_path", None), projection_id)
+        verified_count = len((compiled or {}).get("verified_ids") or [])
+        badge = f"{verified_count} verified" if verified_count else "draft / uncompiled"
         result.append({
             "id": f"dag_mab:{projection_id}",
-            "label": f"MAB Task Pack · {project_name} ({projection_id[:8]})",
+            "label": f"MAB Task Pack · {project_name} ({projection_id[:8]} · {badge})",
             "kind": "table",
             "aggregates": False,
             "fields": DAG_MAB_FIELDS,

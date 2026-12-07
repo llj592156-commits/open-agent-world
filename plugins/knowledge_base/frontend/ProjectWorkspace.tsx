@@ -38,7 +38,40 @@ const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 type DagExportResult = { filename: string; media_type: string; content_base64: string;
   audit?: { all_passed?: boolean; commit_count?: number; debug_count?: number };
-  summary?: { exported_ids?: string[] } };
+  summary?: { exported_ids?: string[]; source?: string; verified_ids?: string[] } };
+type DagCompileResult = { projection_id: string; verified_ids?: string[]; draft_ids?: string[]; skipped_hpc_ids?: string[] };
+type CompiledCounterexample = { name: string; kind: string; score: number; rejected_properly: boolean };
+type CompiledTaskSummary = {
+  question_id: string;
+  is_debug: boolean;
+  status: "verified" | "draft";
+  attempts: number;
+  gold_score: number;
+  deterministic_weight: number;
+  llm_judge_weight: number;
+  data_file_count: number;
+  starter_file_count: number;
+  errors: string[];
+  counterexamples: CompiledCounterexample[];
+  files: string[];
+};
+type CompiledBenchmarkSummary = {
+  compiled_at?: string;
+  repo_id?: string;
+  max_tier?: string;
+  verified_ids: string[];
+  draft_ids: string[];
+  skipped_hpc_ids: string[];
+  tasks: CompiledTaskSummary[];
+};
+function shortTaskLabel(questionId: string, repoId?: string) {
+  let label = questionId.replace(/^(DAG|DBG)_/, "");
+  if (repoId) {
+    const prefix = `${repoId}_`;
+    if (label.startsWith(prefix)) label = label.slice(prefix.length);
+  }
+  return label || questionId;
+}
 function downloadBase64(filename: string, mediaType: string, encoded: string) {
   const binary = atob(encoded);
   const bytes = new Uint8Array(binary.length);
@@ -105,6 +138,11 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
   const [history, setHistory] = useState(false);
   const [graphSelection, setGraphSelection] = useState("");
   const [rename, setRename] = useState<string>();
+  const [compiledBenchmark, setCompiledBenchmark] = useState<CompiledBenchmarkSummary | null>(null);
+  const [selectedCompiledId, setSelectedCompiledId] = useState("");
+  const [compiledTaskFiles, setCompiledTaskFiles] = useState<Record<string, Record<string, string>>>({});
+  const [selectedCompiledFile, setSelectedCompiledFile] = useState("");
+  const [loadingCompiledFile, setLoadingCompiledFile] = useState(false);
   const mounted = useRef(true);
   const filesInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
@@ -264,6 +302,47 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
   const currentResult = resultDetail?.id === resultId ? resultDetail : undefined;
   const isDagResult = !!currentResult && !!currentResult.data && typeof currentResult.data === "object" && !Array.isArray(currentResult.data)
     && Array.isArray((currentResult.data as { commit_dag?: unknown }).commit_dag);
+  const loadCompiledBenchmark = useCallback(async (projectionId: string) => {
+    try {
+      const value = await call("compiled_dag_benchmark", { projection_id: projectionId }) as { compiled?: CompiledBenchmarkSummary | null };
+      if (!mounted.current) return;
+      setCompiledBenchmark(value.compiled ?? null);
+    } catch {
+      if (mounted.current) setCompiledBenchmark(null);
+    }
+  }, [call]);
+  useEffect(() => {
+    setSelectedCompiledId("");
+    setSelectedCompiledFile("");
+    setCompiledTaskFiles({});
+    if (!currentResult || !isDagResult || currentResult.status !== "completed") {
+      setCompiledBenchmark(null);
+      return;
+    }
+    void loadCompiledBenchmark(currentResult.id);
+  }, [currentResult?.id, currentResult?.status, isDagResult, loadCompiledBenchmark]);
+  const inspectCompiledTask = useCallback(async (task: CompiledTaskSummary) => {
+    if (!currentResult) return;
+    if (selectedCompiledId === task.question_id) {
+      setSelectedCompiledId("");
+      setSelectedCompiledFile("");
+      return;
+    }
+    setSelectedCompiledId(task.question_id);
+    setSelectedCompiledFile(task.files[0] ?? "");
+    if (!task.files.length || compiledTaskFiles[task.question_id]) return;
+    setLoadingCompiledFile(true);
+    try {
+      const value = await call("compiled_dag_benchmark", { projection_id: currentResult.id, question_id: task.question_id }) as { files?: Record<string, string> };
+      if (mounted.current && value.files) {
+        setCompiledTaskFiles(prev => ({ ...prev, [task.question_id]: value.files! }));
+      }
+    } catch (reason) {
+      if (mounted.current) setError(message(reason));
+    } finally {
+      if (mounted.current) setLoadingCompiledFile(false);
+    }
+  }, [call, compiledTaskFiles, currentResult, selectedCompiledId]);
   const canRunAgent = !deployed && !!agent && typeof host.runAgent === "function";
   const canRun = !!selectedModel || canRunAgent;
   const runBusy = busy || !!agentTask;
@@ -324,6 +403,27 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
       note: revisionNote, expected_revision: currentResult.revision });
     setResultId((value.projection as Projection).id); setResultEdit(undefined); setRevisionNote(""); await load();
   });
+  const compileDagBenchmark = (targetIds?: string[], reuseVerified = true) => currentResult && perform(async () => {
+    setNotice(targetIds?.length
+      ? t("Recompiling {v0} (fixtures + behavioral pytest + Gold/Buggy verification)…", { v0: targetIds.join(", ") })
+      : t("Compiling deterministic benchmark tasks (fixtures + behavioral pytest + Gold/Buggy verification)…"));
+    const value = await call("compile_dag_benchmark", {
+      projection_id: currentResult.id,
+      model_ref: selectedModel || undefined,
+      max_tier: "T1_WORKSTATION_MINUTES",
+      include_debug: true,
+      max_repair_rounds: 1,
+      max_workers: 5,
+      reuse_verified: reuseVerified,
+      ...(targetIds?.length ? { target_ids: targetIds } : {}),
+    }) as DagCompileResult;
+    const verified = value.verified_ids?.length ?? 0;
+    const drafts = value.draft_ids?.length ?? 0;
+    const hpc = value.skipped_hpc_ids?.length ?? 0;
+    setCompiledTaskFiles({});
+    await loadCompiledBenchmark(currentResult.id);
+    setNotice(t("Compiled benchmark: {v0} verified, {v1} draft, {v2} HPC-only skipped.", { v0: verified, v1: drafts, v2: hpc }));
+  });
   const exportDag = (format: "html" | "mab") => currentResult && perform(async () => {
     const value = await call(format === "html" ? "export_dag_html" : "export_dag_mab", {
       projection_id: currentResult.id,
@@ -332,11 +432,14 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
     }) as DagExportResult;
     downloadBase64(value.filename, value.media_type, value.content_base64);
     const count = value.summary?.exported_ids?.length;
-    setNotice(value.audit?.all_passed === false
-      ? t("Exported {v0}; the DAG audit still has warnings", { v0: value.filename })
-      : count === undefined
-        ? t("Exported {v0}", { v0: value.filename })
-        : t("Exported {v0} with {v1} tasks", { v0: value.filename, v1: count }));
+    const isVerified = value.summary?.source === "compiled_verified";
+    setNotice(isVerified && count !== undefined
+      ? t("Exported verified benchmark {v0} ({v1} tasks)", { v0: value.filename, v1: count })
+      : value.audit?.all_passed === false
+        ? t("Exported {v0}; the DAG audit still has warnings", { v0: value.filename })
+        : count === undefined
+          ? t("Exported {v0}", { v0: value.filename })
+          : t("Exported {v0} with {v1} tasks", { v0: value.filename, v1: count }));
   });
   // One Stop for every kind of extraction. It does not go through perform(): a busy
   // card must still be stoppable. A cancelled run leaves its projection "running", so
@@ -475,8 +578,94 @@ export function ProjectWorkspace({ host, cardId, tab, visible, onTab, deployed, 
               {currentResult.error && <p role="alert" className="knowledge-error">{currentResult.error}</p>}
               {currentResult.stale && <div role="status" className="knowledge-confirm"><p>{currentResult.stale_reason} {t("Review it, or extract again from the current files.")}</p>
                 <div className="project-action-row"><button type="button" className="knowledge-primary" disabled={runBusy || !canRun} onClick={() => void execute([currentResult.project_id], true, currentResult.space_id)}><RefreshCw size={15} />{t("Re-extract")}</button></div></div>}
-              {currentResult.status === "completed" && <><div className="project-result-actions">{isDagResult && <><button type="button" disabled={runBusy} onClick={() => void exportDag("html")}><Download size={15} />{t("Export DAG HTML")}</button><button type="button" disabled={runBusy} onClick={() => void exportDag("mab")}><Download size={15} />{t("Export MAB Tasks")}</button></>}<button type="button" disabled={runBusy || !canRun} onClick={() => void review()}><Sparkles size={15} />{t("Review result")}</button><button type="button" disabled={runBusy || !canRun} onClick={() => setPostProcess("")}><Layers3 size={15} />{t("Post-process")}</button><button type="button" disabled={runBusy} onClick={() => { setResultEdit(pretty(currentResult.data)); setRevisionNote(""); }}><Pencil size={15} />{t("Edit result")}</button>
-                <button type="button" disabled={runBusy || !canRun} onClick={() => void execute([currentResult.project_id], true, currentResult.space_id)}><RefreshCw size={15} />{t("Re-extract")}</button></div>
+              {currentResult.status === "completed" && <><div className="project-result-actions">
+                {isDagResult ? <>
+                  <button type="button" className={currentResult.stale ? undefined : "knowledge-primary"} disabled={runBusy} onClick={() => void compileDagBenchmark()}><CheckCircle2 size={15} />{t("Compile Benchmark")}</button>
+                  <button type="button" disabled={runBusy} onClick={() => void exportDag("mab")}><Download size={15} />{t("Export MAB Tasks")}</button>
+                  <details className="project-more-menu">
+                    <summary>{t("More")}<ChevronDown size={14} /></summary>
+                    <div className="project-more-popover" onClick={event => { (event.currentTarget.closest("details") as HTMLDetailsElement | null)?.removeAttribute("open"); }}>
+                      <button type="button" disabled={runBusy} onClick={() => void exportDag("html")}><Download size={14} />{t("Export DAG HTML")}</button>
+                      <button type="button" disabled={runBusy || !canRun} onClick={() => void review()}><Sparkles size={14} />{t("Review result")}</button>
+                      <button type="button" disabled={runBusy || !canRun} onClick={() => setPostProcess("")}><Layers3 size={14} />{t("Post-process")}</button>
+                      <button type="button" disabled={runBusy} onClick={() => { setResultEdit(pretty(currentResult.data)); setRevisionNote(""); }}><Pencil size={14} />{t("Edit result")}</button>
+                      {!currentResult.stale && <button type="button" disabled={runBusy || !canRun} onClick={() => void execute([currentResult.project_id], true, currentResult.space_id)}><RefreshCw size={14} />{t("Re-extract")}</button>}
+                    </div>
+                  </details>
+                </> : <>
+                  <button type="button" disabled={runBusy || !canRun} onClick={() => void review()}><Sparkles size={15} />{t("Review result")}</button>
+                  <button type="button" disabled={runBusy || !canRun} onClick={() => setPostProcess("")}><Layers3 size={15} />{t("Post-process")}</button>
+                  <details className="project-more-menu">
+                    <summary>{t("More")}<ChevronDown size={14} /></summary>
+                    <div className="project-more-popover" onClick={event => { (event.currentTarget.closest("details") as HTMLDetailsElement | null)?.removeAttribute("open"); }}>
+                      <button type="button" disabled={runBusy} onClick={() => { setResultEdit(pretty(currentResult.data)); setRevisionNote(""); }}><Pencil size={14} />{t("Edit result")}</button>
+                      {!currentResult.stale && <button type="button" disabled={runBusy || !canRun} onClick={() => void execute([currentResult.project_id], true, currentResult.space_id)}><RefreshCw size={14} />{t("Re-extract")}</button>}
+                    </div>
+                  </details>
+                </>}
+              </div>
+                {isDagResult && compiledBenchmark && <details className="project-compiled-panel" open>
+                  <summary className="project-compiled-summary">
+                    <ChevronDown size={14} />
+                    <strong>{t("Compiled Benchmark")}</strong>
+                    <span className="project-compiled-pill is-verified">{compiledBenchmark.verified_ids.length} {t("verified")}</span>
+                    {compiledBenchmark.draft_ids.length > 0 && <span className="project-compiled-pill is-draft">{compiledBenchmark.draft_ids.length} {t("draft")}</span>}
+                    {compiledBenchmark.skipped_hpc_ids.length > 0 && <span className="project-compiled-pill is-muted">{compiledBenchmark.skipped_hpc_ids.length} HPC</span>}
+                    <button type="button" className="knowledge-icon-button project-compiled-refresh" aria-label={t("Refresh compiled benchmark")} title={t("Refresh compiled benchmark")}
+                      onClick={event => { event.preventDefault(); event.stopPropagation(); setCompiledTaskFiles({}); void loadCompiledBenchmark(currentResult.id); }}>
+                      <RefreshCw size={13} />
+                    </button>
+                  </summary>
+                  <div className="project-compiled-list">
+                    {compiledBenchmark.tasks.map(task => {
+                      const isOpen = selectedCompiledId === task.question_id;
+                      const loadedFiles = compiledTaskFiles[task.question_id];
+                      const activeFile = selectedCompiledFile && task.files.includes(selectedCompiledFile) ? selectedCompiledFile : (task.files[0] ?? "");
+                      return <div key={task.question_id} className={`project-compiled-item${isOpen ? " is-open" : ""}`}>
+                        <button type="button" className="project-compiled-row" aria-expanded={isOpen} onClick={() => void inspectCompiledTask(task)}>
+                          <span className={`project-compiled-pill is-${task.status}`}>{task.status === "verified" ? t("Verified") : t("Draft")}</span>
+                          <span className="project-compiled-kind">{task.is_debug ? "Debug" : "Commit"}</span>
+                          <strong className="project-compiled-name" title={task.question_id}>{shortTaskLabel(task.question_id, compiledBenchmark.repo_id)}</strong>
+                          <span className="project-compiled-metrics">
+                            <span>Gold {task.gold_score.toFixed(2)}</span>
+                            <span>{Math.round(task.deterministic_weight * 100)}% pytest</span>
+                            <span>{task.files.length} {t("files")}</span>
+                          </span>
+                        </button>
+                        {isOpen && <div className="project-compiled-detail">
+                          <div className="project-compiled-meta-line">
+                            <code>{task.question_id}</code>
+                            <span className="project-compiled-meta-right">
+                              <span>{t("Data")}: {task.data_file_count}{task.starter_file_count > 0 ? ` · Starter: ${task.starter_file_count}` : ""} · {t("Attempts")}: {task.attempts}</span>
+                              <button type="button" className="project-compiled-recompile" disabled={runBusy}
+                                title={t("Force recompile only this task (keeps other verified tasks)")}
+                                onClick={() => void compileDagBenchmark([task.question_id], false)}>
+                                <RefreshCw size={12} />{t("Recompile")}
+                              </button>
+                            </span>
+                          </div>
+                          {task.errors.length > 0 && <div className="project-compiled-errors" role="alert">
+                            {task.errors.map((err, idx) => <div key={idx}>{err}</div>)}
+                          </div>}
+                          {task.counterexamples.length > 0 && <div className="project-compiled-gates">
+                            {task.counterexamples.map((ce, idx) => <span key={idx} className={`project-compiled-pill ${ce.rejected_properly ? "is-verified" : "is-draft"}`}>
+                              {ce.rejected_properly ? "✓" : "✗"} {ce.kind} · {ce.name}: {ce.score.toFixed(2)}
+                            </span>)}
+                          </div>}
+                          {task.files.length > 0 ? <div className="project-compiled-files">
+                            <div className="project-compiled-file-tabs">
+                              {task.files.map(rel => <button key={rel} type="button" className={activeFile === rel ? "is-active" : undefined} onClick={() => setSelectedCompiledFile(rel)}>
+                                <FileText size={12} />{rel}
+                              </button>)}
+                            </div>
+                            {loadingCompiledFile && !loadedFiles ? <p className="knowledge-meta">{t("Loading file contents…")}</p>
+                              : activeFile && loadedFiles ? <pre className="project-json project-compiled-code">{loadedFiles[activeFile] ?? ""}</pre> : null}
+                          </div> : <p className="knowledge-meta">{t("No generated files for this draft task.")}</p>}
+                        </div>}
+                      </div>;
+                    })}
+                  </div>
+                </details>}
                 {postProcess !== undefined && <form className="project-space-editor" onSubmit={event => { event.preventDefault(); void review(postProcess); }}><label>{t("Post-processing instructions")}<textarea aria-label={t("Post-processing instructions")} rows={3} value={postProcess} onChange={event => setPostProcess(event.target.value)} placeholder={t("For example: normalize units and check the reported values against the source.")} /></label><div className="project-action-row"><button type="button" onClick={() => setPostProcess(undefined)}>{t("Cancel")}</button><button type="submit" className="knowledge-primary" disabled={busy || !postProcess.trim()}>{t("Run post-processing")}</button></div></form>}
                 {resultEdit !== undefined ? <div className="project-space-editor"><label>{t("Result JSON")}<textarea aria-label={t("Result JSON")} rows={14} className="project-code" value={resultEdit} onChange={event => setResultEdit(event.target.value)} /></label><label>{t("Revision note")}<input aria-label={t("Revision note")} value={revisionNote} onChange={event => setRevisionNote(event.target.value)} /></label><div className="project-action-row"><button type="button" onClick={() => setResultEdit(undefined)}>{t("Cancel")}</button><button type="button" className="knowledge-primary" disabled={busy || !revisionNote.trim()} onClick={() => void revise()}>{t("Save revision")}</button></div></div>
                   : <ProjectionData projection={currentResult} definition={currentResult.space_snapshot?.definition} selected={graphSelection} onSelect={setGraphSelection} />}

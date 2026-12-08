@@ -16,6 +16,7 @@ from mkb.spaces.dag_mab import DEFAULT_MAX_TIER, TIERS, build_question_files
 from .actions import Request, _bounded, _client
 from .dag_benchmark_compiler import (
     _make_oaw_llm_caller,
+    _resolve_blind_solver_caller,
     audit_dag_for_benchmark,
     build_compiled_pack_files,
     compile_dag_tasks,
@@ -37,6 +38,7 @@ class DagCompiledGetRequest(Request):
 class DagCompileRequest(Request):
     projection_id: str
     model_ref: str | None = None
+    blind_solver_model_ref: str | None = None
     max_tier: Literal[
         "T0_CPU_SECONDS",
         "T1_WORKSTATION_MINUTES",
@@ -129,9 +131,12 @@ def compiled_dag_benchmark(context, arguments):
             "compiled_at": compiled.get("compiled_at"),
             "repo_id": compiled.get("repo_id"),
             "max_tier": compiled.get("max_tier"),
+            "candidate_qualified": bool(compiled.get("candidate_qualified", compiled.get("benchmark_ready"))),
+            "readiness_stage": compiled.get("readiness_stage") or ("candidate_qualified" if compiled.get("benchmark_ready") else "draft"),
             "benchmark_ready": bool(compiled.get("benchmark_ready")),
             "raw_dag_audit_passed": bool(compiled.get("raw_dag_audit_passed")),
             "compiled_undefined_references": list(compiled.get("compiled_undefined_references") or []),
+            "compiled_audit": compiled.get("compiled_audit") or {},
             "blind_solver_summary": compiled.get("blind_solver_summary") or {},
             "verified_ids": list(compiled.get("verified_ids") or []),
             "draft_ids": list(compiled.get("draft_ids") or []),
@@ -147,6 +152,12 @@ def compile_dag_benchmark(context, arguments):
         raise KnowledgeError(f"max_tier must be one of {', '.join(TIERS)}")
     data = _projection_data(context, request.projection_id)
     llm_caller = _make_oaw_llm_caller(context, request.model_ref)
+    blind_solver_caller, blind_solver_model_name = _resolve_blind_solver_caller(
+        context,
+        primary_model_ref=request.model_ref,
+        blind_solver_model_ref=request.blind_solver_model_ref,
+        primary_caller=llm_caller,
+    )
     storage_path = getattr(context, "storage_path", None)
     existing = load_compiled_benchmark(storage_path, request.projection_id) if storage_path else None
 
@@ -157,6 +168,8 @@ def compile_dag_benchmark(context, arguments):
     compiled = compile_dag_tasks(
         data,
         llm_caller=llm_caller,
+        blind_solver_llm_caller=blind_solver_caller,
+        blind_solver_model_name=blind_solver_model_name,
         max_tier=request.max_tier,
         include_debug=request.include_debug,
         max_repair_rounds=request.max_repair_rounds,
@@ -175,9 +188,12 @@ def compile_dag_benchmark(context, arguments):
     return _bounded({
         "projection_id": request.projection_id,
         "compiled_at": compiled["compiled_at"],
+        "candidate_qualified": bool(compiled.get("candidate_qualified")),
+        "readiness_stage": compiled.get("readiness_stage") or "draft",
         "benchmark_ready": bool(compiled.get("benchmark_ready")),
         "raw_dag_audit_passed": bool(compiled.get("raw_dag_audit_passed")),
         "compiled_undefined_references": list(compiled.get("compiled_undefined_references") or []),
+        "compiled_audit": compiled.get("compiled_audit") or {},
         "blind_solver_summary": compiled.get("blind_solver_summary") or {},
         "verified_ids": compiled["verified_ids"],
         "draft_ids": compiled["draft_ids"],

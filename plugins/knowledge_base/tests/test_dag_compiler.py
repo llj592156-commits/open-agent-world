@@ -1762,4 +1762,246 @@ def test_data_path_parity_gate_catches_bare_models_subpath():
     assert ok["verified"] is True, ok["errors"]
 
 
+def test_cli_isolation_antipattern_gate_catches_cross_dir_ws_script_and_allows_copytree_or_out_flag():
+    bad_test = """
+import os, shutil, subprocess, sys
+from pathlib import Path
+WS = Path(os.environ['MAT_BENCH_WORKSPACE'])
+def test_cli_fresh_artifacts(tmp_path):
+    shutil.copytree(WS / 'data', tmp_path / 'data')
+    cp = subprocess.run([sys.executable, str(WS / 'scripts/evaluate.py')], cwd=tmp_path, capture_output=True, text=True)
+    assert cp.returncode == 0
+    assert (tmp_path / 'results/test_metrics.json').is_file()
+"""
+    errs = compiler._check_cli_isolation_antipattern(bad_test)
+    assert len(errs) == 1
+    assert "CLI isolation antipattern in test_cli_fresh_artifacts" in errs[0]
+
+    good_copytree_test = """
+import os, shutil, subprocess, sys
+from pathlib import Path
+WS = Path(os.environ['MAT_BENCH_WORKSPACE'])
+def test_cli_fresh_artifacts(tmp_path):
+    repo = tmp_path / 'repo'
+    shutil.copytree(WS, repo, ignore=shutil.ignore_patterns('results', '__pycache__'))
+    cp = subprocess.run([sys.executable, str(repo / 'scripts/evaluate.py')], cwd=repo, capture_output=True, text=True)
+    assert cp.returncode == 0
+    assert (repo / 'results/test_metrics.json').is_file()
+"""
+    assert compiler._check_cli_isolation_antipattern(good_copytree_test) == []
+
+    good_out_flag_test = """
+import os, subprocess, sys
+from pathlib import Path
+WS = Path(os.environ['MAT_BENCH_WORKSPACE'])
+def test_cli_writes_fresh_artifacts(tmp_path):
+    out = tmp_path / 'results'
+    cp = subprocess.run([sys.executable, str(WS / 'src/train.py'), '--out', str(out)], cwd=str(tmp_path), capture_output=True, text=True)
+    assert cp.returncode == 0
+"""
+    assert compiler._check_cli_isolation_antipattern(good_out_flag_test) == []
+
+
+def test_step_c_uses_dedicated_blind_solver_caller_and_resolves_qwen4_max(monkeypatch):
+    from types import SimpleNamespace
+
+    # 1. Verify _resolve_blind_solver_caller defaults to qwen4-max and falls back to primary connection with model override
+    class FakeContext:
+        def resolve_model(self, ref):
+            if ref in ("oaw:default", "oaw:model:primary"):
+                return SimpleNamespace(base_url="https://example.invalid/v1", api_key="k", model_id="deepseek-v4-pro", max_output_tokens=65536)
+            raise KeyError(f"Unknown model ref {ref}")
+
+    monkeypatch.delenv("OAW_BLIND_SOLVER_MODEL", raising=False)
+    ctx = FakeContext()
+    primary = compiler._make_oaw_llm_caller(ctx, "oaw:model:primary")
+    assert getattr(primary, "model_name") == "deepseek-v4-pro"
+    blind_caller, blind_name = compiler._resolve_blind_solver_caller(
+        ctx, primary_model_ref="oaw:model:primary", blind_solver_model_ref=None, primary_caller=primary,
+    )
+    assert blind_name == "qwen4-max"
+    assert getattr(blind_caller, "model_name") == "qwen4-max"
+    assert blind_caller is not primary
+
+    same_caller, same_name = compiler._resolve_blind_solver_caller(
+        ctx, primary_model_ref="oaw:model:primary", blind_solver_model_ref="same", primary_caller=primary,
+    )
+    assert same_caller is primary
+    assert same_name == "deepseek-v4-pro"
+
+    # 2. Verify compile_single_task routes Step A/B to primary caller and Step C to blind_solver_llm_caller
+    gold_src = (
+        "import json\nfrom pathlib import Path\n"
+        "def compute(x: float) -> float:\n    return 2.0 * x + 1.0\n"
+        "if __name__ == '__main__':\n"
+        "    root = Path(__file__).resolve().parents[1]\n"
+        "    x = json.loads((root / 'data/in.json').read_text(encoding='utf-8'))['x']\n"
+        "    (root / 'results').mkdir(exist_ok=True)\n"
+        "    (root / 'results/out.json').write_text(json.dumps({'y': compute(x)}), encoding='utf-8')\n"
+    )
+    test_src = (
+        "import importlib, json, os, shutil, subprocess, sys\nfrom pathlib import Path\n"
+        "WS = Path(os.environ['MAT_BENCH_WORKSPACE'])\n"
+        "def test_api(monkeypatch):\n"
+        "    monkeypatch.syspath_prepend(str(WS / 'src'))\n"
+        "    importlib.sys.modules.pop('mod', None)\n"
+        "    m = importlib.import_module('mod')\n"
+        "    assert m.compute(3.0) == 7.0\n"
+        "    assert m.compute(-2.0) == -3.0\n"
+        "def test_cli(tmp_path):\n"
+        "    repo = tmp_path / 'repo'\n"
+        "    shutil.copytree(WS, repo, ignore=shutil.ignore_patterns('results', '__pycache__'))\n"
+        "    cp = subprocess.run([sys.executable, str(repo / 'src/mod.py')], cwd=repo, capture_output=True, text=True)\n"
+        "    assert cp.returncode == 0\n"
+        "    assert json.loads((repo / 'results/out.json').read_text(encoding='utf-8'))['y'] == 9.0\n"
+    )
+    primary_calls: list[str] = []
+    blind_calls: list[str] = []
+
+    def fake_primary(messages):
+        payload = json.loads(messages[1]["content"])
+        stage = payload.get("stage", "A")
+        primary_calls.append(stage)
+        if stage == "A":
+            return {
+                "step": "A", "title": "Linear Model", "difficulty": "easy", "domain": "agnostic", "task_type": "simulation",
+                "intent": "Compute y=2x+1.", "constraints": ["Pure Python stdlib only."],
+                "expected_artifacts": ["src/mod.py", "results/out.json"],
+                "prompt_markdown": "## Required Python API\n- `compute(x)` in `src/mod.py` returns `2*x + 1`. Read `data/in.json` and write `results/out.json`.",
+                "data_files": {"data/in.json": json.dumps({"x": 4.0})},
+                "starter_workspace": {},
+                "gold_solution": {"files": {"src/mod.py": gold_src}, "run_command": ["python", "src/mod.py"]},
+            }
+        return {
+            "step": "B",
+            "test_file_content": test_src,
+            "test_criteria": [
+                {"id": "pytest_api", "nodeid": "test_api", "criterion": "[Must] compute returns 2x+1.", "weight": 0.5},
+                {"id": "pytest_cli", "nodeid": "test_cli", "criterion": "[Must] CLI writes fresh out.json.", "weight": 0.4},
+            ],
+            "counterexamples": [
+                {"name": "bug", "kind": "buggy", "files": {"src/mod.py": gold_src.replace("2.0 * x + 1.0", "2.0 * x")}, "run_command": ["python", "src/mod.py"], "must_fail_criteria": ["pytest_api"]},
+                {"name": "sc", "kind": "shortcut", "files": {"src/mod.py": gold_src.replace("2.0 * x + 1.0", "0.0")}, "run_command": ["python", "src/mod.py"], "must_fail_criteria": ["pytest_api"]},
+                {"name": "partial", "kind": "shortcut_partial", "files": {"src/mod.py": gold_src.replace("compute(x)", "0.0")}, "run_command": ["python", "src/mod.py"], "must_fail_criteria": ["pytest_cli"]},
+            ],
+        }
+
+    def fake_blind(messages):
+        payload = json.loads(messages[1]["content"])
+        blind_calls.append(payload.get("stage", "C"))
+        return {"step": "C_blind", "files": {"src/mod.py": gold_src}, "run_command": ["python", "src/mod.py"]}
+
+    res = compiler.compile_single_task(
+        dag_data={"repo_metadata": {"repo_id": "demo"}},
+        entry={"commit_id": "C1", "title": "Linear"},
+        question_id="DAG_demo_C1",
+        repo_id="demo",
+        is_debug=False,
+        llm_caller=fake_primary,
+        blind_solver_llm_caller=fake_blind,
+        blind_solver_model_name="qwen4-max",
+        max_repair_rounds=1,
+    )
+    assert res["task_verified"] is True, res["errors"]
+    assert primary_calls == ["A", "B"]
+    assert blind_calls == ["C_blind"]
+    assert res["blind_solver_report"]["model"] == "qwen4-max"
+    assert res["blind_solver_report"]["diagnostic_status"] == "blind_passed"
+
+
+def test_candidate_qualified_vs_benchmark_ready_respects_raw_dag_audit():
+    dag_with_raw_undef = {
+        "repo_metadata": {"repo_id": "aimd_demo"},
+        "commit_dag": [
+            {
+                "commit_id": "C1",
+                "title": "Demo",
+                "difficulty_and_compute": {"self_compute_tier": "T0_CPU_SECONDS"},
+                "benchmark_contract": {
+                    "execution_tier": "local",
+                    "verification_criteria": [{"criterion": "Compare against reference_Ea"}],
+                },
+            }
+        ],
+        "side_branch_debugging_cases": [],
+    }
+    gold_src = (
+        "import json\nfrom pathlib import Path\n"
+        "def calc(): return 0.35\n"
+        "if __name__ == '__main__':\n"
+        "    Path('results').mkdir(exist_ok=True)\n"
+        "    Path('results/out.json').write_text(json.dumps({'ea': calc()}), encoding='utf-8')\n"
+    )
+    test_src = (
+        "import importlib, os\nfrom pathlib import Path\n"
+        "WS = Path(os.environ['MAT_BENCH_WORKSPACE'])\n"
+        "def test_calc(monkeypatch):\n"
+        "    monkeypatch.syspath_prepend(str(WS / 'src'))\n"
+        "    importlib.sys.modules.pop('m', None)\n"
+        "    assert importlib.import_module('m').calc() == 0.35\n"
+    )
+
+    def caller(messages):
+        stage = json.loads(messages[1]["content"]).get("stage", "A")
+        if stage == "A":
+            return {
+                "step": "A", "title": "Ea", "difficulty": "easy", "domain": "agnostic", "task_type": "simulation",
+                "intent": "Ea=0.35 eV.", "constraints": ["Pure Python stdlib only."],
+                "expected_artifacts": ["src/m.py", "results/out.json"],
+                "prompt_markdown": "## Required Python API\n- `calc()` in `src/m.py` returns `0.35`.",
+                "data_files": {"data/in.json": "{}"},
+                "starter_workspace": {},
+                "gold_solution": {"files": {"src/m.py": gold_src}, "run_command": ["python", "src/m.py"]},
+            }
+        if stage == "B":
+            return {
+                "step": "B",
+                "test_file_content": test_src,
+                "test_criteria": [{"id": "pytest_calc", "nodeid": "test_calc", "criterion": "[Must] calc == 0.35.", "weight": 0.9}],
+                "counterexamples": [
+                    {"name": "bug", "kind": "buggy", "files": {"src/m.py": gold_src.replace("0.35", "0.10")}, "run_command": ["python", "src/m.py"], "must_fail_criteria": ["pytest_calc"]},
+                    {"name": "sc", "kind": "shortcut", "files": {"src/m.py": gold_src.replace("0.35", "0.0")}, "run_command": ["python", "src/m.py"], "must_fail_criteria": ["pytest_calc"]},
+                    {"name": "partial", "kind": "shortcut_partial", "files": {"src/m.py": gold_src.replace("0.35", "0.99")}, "run_command": ["python", "src/m.py"], "must_fail_criteria": ["pytest_calc"]},
+                ],
+            }
+        return {"step": "C_blind", "files": {"src/m.py": gold_src}, "run_command": ["python", "src/m.py"]}
+
+    compiled = compiler.compile_dag_tasks(
+        dag_with_raw_undef,
+        llm_caller=caller,
+        blind_solver_model_name="qwen4-max",
+        include_debug=False,
+        max_workers=1,
+    )
+    assert compiled["candidate_qualified"] is True
+    assert compiled["readiness_stage"] == "candidate_qualified"
+    assert compiled["raw_dag_audit_passed"] is False
+    # Never claims benchmark_ready=True when raw_dag_audit_passed=False
+    assert compiled["benchmark_ready"] is False
+    assert compiled["blind_solver_summary"]["model"] == "qwen4-max"
+
+
+def test_materialize_data_files_rejects_binary_pickle_fixture():
+    spec = {
+        "fixture_generator_py": (
+            "import pickle\nfrom pathlib import Path\n"
+            "Path('data').mkdir(exist_ok=True)\n"
+            "Path('data/graphs.bin').write_bytes(pickle.dumps({'a': [1, 2, 3]}))\n"
+        ),
+    }
+    with pytest.raises(ValueError, match="non-UTF-8 binary file"):
+        compiler._materialize_data_files(spec)
+
+
+def test_classify_pytest_outcome_keeps_assertion_failed_when_stderr_mentions_importerror():
+    out = (
+        "FAILED test_behavioral.py::test_training_completes - AssertionError: "
+        "Script failed with stderr: ModuleNotFoundError: No module named 'torch'\n"
+    )
+    assert compiler._classify_pytest_outcome(1, out) == "assertion_failed"
+    assert compiler._classify_pytest_outcome(2, "ERROR collecting test_behavioral.py") == "collection_error"
+
+
+
+
 

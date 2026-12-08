@@ -22,6 +22,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tempfile
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -137,7 +138,18 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _parse_sse_stream(resp) -> tuple[str, str | None]:
+def _compiler_trace_log(line: str) -> None:
+    """Append a single-line diagnostic trace entry to %TEMP%/oaw_dag_compiler_trace.log."""
+    try:
+        trace_path = Path(tempfile.gettempdir()) / "oaw_dag_compiler_trace.log"
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with trace_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {line}\n")
+    except OSError:
+        pass
+
+
+def _parse_sse_stream(resp, *, stats: dict[str, int] | None = None) -> tuple[str, str | None]:
     """Consume an OpenAI-compatible SSE stream, returning (content, finish_reason)."""
     content_type = (resp.headers.get("content-type") or "").lower()
     if "text/event-stream" not in content_type:
@@ -145,9 +157,15 @@ def _parse_sse_stream(resp) -> tuple[str, str | None]:
             resp.read()
         body = resp.json()
         choice = body["choices"][0]
-        return str(choice["message"].get("content") or ""), choice.get("finish_reason")
+        msg = choice.get("message") or {}
+        content = str(msg.get("content") or "")
+        if stats is not None:
+            stats["content_chars"] = len(content)
+            stats["reasoning_chars"] = len(str(msg.get("reasoning_content") or ""))
+        return content, choice.get("finish_reason")
 
     parts: list[str] = []
+    reasoning_chars = 0
     finish_reason: str | None = None
     for raw_line in resp.iter_lines():
         line = raw_line.strip()
@@ -170,70 +188,163 @@ def _parse_sse_stream(resp) -> tuple[str, str | None]:
         text = delta.get("content")
         if isinstance(text, str) and text:
             parts.append(text)
+        rtext = delta.get("reasoning_content")
+        if isinstance(rtext, str) and rtext:
+            reasoning_chars += len(rtext)
         fr = choice.get("finish_reason")
         if fr:
             finish_reason = str(fr)
-    return "".join(parts), finish_reason
+    joined = "".join(parts)
+    if stats is not None:
+        stats["content_chars"] = len(joined)
+        stats["reasoning_chars"] = reasoning_chars
+    return joined, finish_reason
 
 
-def _make_oaw_llm_caller(context, model_ref: str | None = None) -> Callable[[list[dict[str, str]]], dict[str, Any]]:
+DEFAULT_BLIND_SOLVER_MODEL_REF = "qwen4-max"
+
+
+def _make_oaw_llm_caller(
+    context,
+    model_ref: str | None = None,
+    *,
+    fallback_model_ref: str | None = None,
+) -> Callable[[list[dict[str, str]]], dict[str, Any]]:
     resolver = getattr(context, "resolve_model", None)
     if resolver is None:
         raise KnowledgeError("This card cannot resolve an OAW model connection for benchmark compilation")
+    requested = (model_ref or "oaw:default").strip()
+    model_id_override: str | None = None
     try:
-        conn = resolver(model_ref or "oaw:default")
+        conn = resolver(requested)
     except Exception as exc:
-        raise KnowledgeError(f"Could not resolve model {model_ref or 'oaw:default'}: {exc}") from exc
+        # Allow bare model IDs (e.g. "qwen4-max") to reuse the primary OAW connection's
+        # base_url + api_key when the model is served on the same OpenAI-compatible endpoint
+        # without requiring a separate connection entry first.
+        is_bare_model_id = bool(requested) and not requested.startswith("oaw:")
+        if is_bare_model_id and fallback_model_ref is not None:
+            try:
+                conn = resolver(fallback_model_ref or "oaw:default")
+                model_id_override = requested
+                logger.info(
+                    "[compile_dag] model_ref=%r not registered in OAW settings; reusing connection from %r with model override",
+                    requested,
+                    fallback_model_ref or "oaw:default",
+                )
+            except Exception as fallback_exc:
+                raise KnowledgeError(
+                    f"Could not resolve model {requested!r} (nor fallback {fallback_model_ref!r}): {fallback_exc}"
+                ) from fallback_exc
+        else:
+            raise KnowledgeError(f"Could not resolve model {requested}: {exc}") from exc
 
     base_url = (getattr(conn, "base_url", None) or "https://api.openai.com/v1").rstrip("/")
     api_key = getattr(conn, "api_key", None) or ""
-    model_id = str(getattr(conn, "model_id", "") or "").removeprefix("openai/")
+    model_id = (model_id_override or str(getattr(conn, "model_id", "") or "")).removeprefix("openai/")
     configured_max = int(getattr(conn, "max_output_tokens", None) or 16384)
-    max_tokens = max(16384, min(131072, configured_max))
+    initial_max_tokens = max(16384, min(65536, configured_max))
+    escalated_max_tokens = max(initial_max_tokens, min(131072, configured_max))
+    thinking_budget_env = os.environ.get("OAW_COMPILER_THINKING_BUDGET", "4096").strip()
+    thinking_budget = int(thinking_budget_env) if thinking_budget_env.isdigit() and int(thinking_budget_env) > 0 else None
 
     def _call(messages: list[dict[str, str]]) -> dict[str, Any]:
         import httpx
 
+        stage_label = "unknown"
+        qid_label = ""
+        try:
+            u = json.loads(messages[-1].get("content") or "{}")
+            if isinstance(u, dict):
+                stage_label = str(u.get("stage") or ("Repair" if "errors" in u else "A"))
+                qid_label = str(u.get("question_id") or "")
+        except Exception:
+            pass
+
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if api_key and api_key != "oaw-no-auth":
             headers["Authorization"] = f"Bearer {api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "temperature": 0.1,
-            "max_tokens": max_tokens,
+            "max_tokens": initial_max_tokens,
             "stream": True,
         }
+        if thinking_budget is not None:
+            payload["thinking_budget"] = thinking_budget
         last_exc: Exception | None = None
         timeout = httpx.Timeout(connect=30.0, read=180.0, write=30.0, pool=30.0)
         with httpx.Client(timeout=timeout) as client:
-            for attempt in range(1, 3):
+            for attempt in range(1, 4):
+                t0 = time.monotonic()
+                stats: dict[str, int] = {}
+                _compiler_trace_log(
+                    f"START model={model_id} stage={stage_label} qid={qid_label} attempt={attempt} "
+                    f"max_tokens={payload['max_tokens']} thinking_budget={payload.get('thinking_budget')}"
+                )
                 try:
                     with client.stream("POST", f"{base_url}/chat/completions", headers=headers, json=payload) as resp:
                         if resp.status_code == 400:
                             err_text = resp.read().decode("utf-8", errors="replace")
+                            _compiler_trace_log(f"HTTP400 model={model_id} stage={stage_label} elapsed={time.monotonic()-t0:.1f}s err={err_text[:160]}")
+                            if "thinking_budget" in payload and ("thinking" in err_text.lower() or "unknown" in err_text.lower() or "extra" in err_text.lower() or "invalid" in err_text.lower()):
+                                payload.pop("thinking_budget", None)
+                                continue
                             if "max_tokens" in err_text:
                                 payload["max_tokens"] = 32768 if payload["max_tokens"] > 32768 else min(configured_max, 8192)
                                 continue
-                            raise KnowledgeError(f"Compiler model HTTP 400: {err_text[:300]}")
+                            raise KnowledgeError(f"Compiler model ({model_id}) HTTP 400: {err_text[:300]}")
                         if resp.status_code != 200:
                             err_text = resp.read().decode("utf-8", errors="replace")
-                            raise KnowledgeError(f"Compiler model HTTP {resp.status_code}: {err_text[:300]}")
-                        content, finish = _parse_sse_stream(resp)
+                            _compiler_trace_log(f"HTTP{resp.status_code} model={model_id} stage={stage_label} elapsed={time.monotonic()-t0:.1f}s err={err_text[:160]}")
+                            raise KnowledgeError(f"Compiler model ({model_id}) HTTP {resp.status_code}: {err_text[:300]}")
+                        content, finish = _parse_sse_stream(resp, stats=stats)
+                    elapsed = time.monotonic() - t0
+                    _compiler_trace_log(
+                        f"DONE model={model_id} stage={stage_label} qid={qid_label} attempt={attempt} "
+                        f"elapsed={elapsed:.1f}s finish={finish} content={stats.get('content_chars', 0)} reasoning={stats.get('reasoning_chars', 0)}"
+                    )
                     if finish == "length":
+                        if payload["max_tokens"] < escalated_max_tokens:
+                            payload["max_tokens"] = escalated_max_tokens
                         raise ValueError(
-                            f"Compiler model hit max_tokens ({payload.get('max_tokens')}) and truncated JSON"
+                            f"Compiler model ({model_id}) hit max_tokens ({payload.get('max_tokens')}) and truncated JSON"
                         )
                     return _extract_json_object(content)
                 except (httpx.TransportError, ValueError, KeyError) as exc:
                     last_exc = exc
-                    logger.warning("[compile_dag] LLM stream attempt %d failed: %s", attempt, str(exc)[:200])
-                    if attempt == 2:
+                    _compiler_trace_log(f"ERR model={model_id} stage={stage_label} attempt={attempt} elapsed={time.monotonic()-t0:.1f}s err={str(exc)[:160]}")
+                    logger.warning("[compile_dag] LLM stream (%s) attempt %d failed: %s", model_id, attempt, str(exc)[:200])
+                    if attempt == 3:
                         break
                     time.sleep(0.8 * attempt)
-        raise KnowledgeError(f"Benchmark compiler model call failed: {last_exc}")
+        raise KnowledgeError(f"Benchmark compiler model ({model_id}) call failed: {last_exc}")
 
+    setattr(_call, "model_name", model_id)
     return _call
+
+
+def _resolve_blind_solver_caller(
+    context,
+    *,
+    primary_model_ref: str | None,
+    blind_solver_model_ref: str | None,
+    primary_caller: Callable[[list[dict[str, str]]], dict[str, Any]],
+) -> tuple[Callable[[list[dict[str, str]]], dict[str, Any]], str]:
+    """Resolve the Step C Blind Solver caller (defaulting to qwen4-max or OAW_BLIND_SOLVER_MODEL)."""
+    raw = blind_solver_model_ref
+    if raw is None:
+        raw = os.environ.get("OAW_BLIND_SOLVER_MODEL", DEFAULT_BLIND_SOLVER_MODEL_REF)
+    cleaned = str(raw or "").strip()
+    primary_name = str(getattr(primary_caller, "model_name", None) or primary_model_ref or "primary")
+    if not cleaned or cleaned.lower() in {"same", "primary", "default"}:
+        return primary_caller, primary_name
+    caller = _make_oaw_llm_caller(
+        context,
+        cleaned,
+        fallback_model_ref=primary_model_ref or "oaw:default",
+    )
+    return caller, str(getattr(caller, "model_name", None) or cleaned)
 
 
 def _normalize_weights(expected_artifacts: list[str], test_criteria: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -268,10 +379,14 @@ def _normalize_weights(expected_artifacts: list[str], test_criteria: list[dict[s
     pytest_items = []
     seen_ids: set[str] = set()
     for idx, item in enumerate(test_criteria):
-        nodeid = str(item.get("nodeid") or "").strip()
-        if not nodeid or not re.match(r"^test_[A-Za-z0-9_]+$", nodeid):
-            raise ValueError(f"Invalid pytest nodeid: {nodeid!r}")
-        cid = _slug(str(item.get("id") or f"pytest_{nodeid}"))
+        raw_nodeid = str(item.get("nodeid") or "").strip()
+        # Strip optional leading file path prefix (e.g. "tests/test_behavioral.py::...")
+        if "::" in raw_nodeid and raw_nodeid.split("::", 1)[0].endswith(".py"):
+            raw_nodeid = raw_nodeid.split("::", 1)[1].strip()
+        nodeid = raw_nodeid
+        if not nodeid or not re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)?test_[A-Za-z0-9_]+$", nodeid):
+            raise ValueError(f"Invalid pytest nodeid: {item.get('nodeid')!r}")
+        cid = _slug(str(item.get("id") or f"pytest_{nodeid.split('::')[-1]}"))
         if cid in seen_ids:
             cid = f"{cid}_{idx + 1}"
         seen_ids.add(cid)
@@ -291,9 +406,17 @@ def _validate_test_source(test_source: str, pytest_items: list[dict[str, Any]]) 
     if "assert " not in test_source:
         raise ValueError("test_file_content must contain real assert statements")
     for item in pytest_items:
-        pattern = rf"def\s+{re.escape(item['nodeid'])}\s*\("
-        if not re.search(pattern, test_source):
-            raise ValueError(f"test_file_content is missing function {item['nodeid']}")
+        nodeid = item["nodeid"]
+        if "::" in nodeid:
+            cls_name, fn_name = nodeid.split("::", 1)
+            if not re.search(rf"class\s+{re.escape(cls_name)}\b", test_source):
+                raise ValueError(f"test_file_content is missing class {cls_name} for {nodeid}")
+            if not re.search(rf"def\s+{re.escape(fn_name)}\s*\(", test_source):
+                raise ValueError(f"test_file_content is missing method {fn_name} for {nodeid}")
+        else:
+            pattern = rf"def\s+{re.escape(nodeid)}\s*\("
+            if not re.search(pattern, test_source):
+                raise ValueError(f"test_file_content is missing function {nodeid}")
 
 
 def _write_file_map(root: Path, files: dict[str, str], *, allow_prefix: str | None = None) -> dict[str, str]:
@@ -364,7 +487,21 @@ def _materialize_data_files(spec: dict[str, Any]) -> dict[str, str]:
             for generated in sorted((tmp_root / "data").rglob("*")):
                 if generated.is_file() and not generated.is_symlink():
                     rel = _safe_rel_path(generated.relative_to(tmp_root).as_posix())
-                    data_files[rel] = generated.read_text(encoding="utf-8", errors="replace")
+                    raw_bytes = generated.read_bytes()
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"fixture_generator_py wrote non-UTF-8 binary file {rel!r} ({exc}). "
+                            "All data/* fixtures MUST be plain UTF-8 text (JSON/CSV/TXT/CIF/POSCAR), "
+                            "NEVER binary pickle/pt files! Replace binary serialization with UTF-8 JSON."
+                        ) from exc
+                    if "\x00" in text:
+                        raise ValueError(
+                            f"fixture_generator_py wrote NUL-containing binary file {rel!r}. "
+                            "All data/* fixtures MUST be plain UTF-8 text (JSON/CSV/TXT/CIF/POSCAR)."
+                        )
+                    data_files[rel] = text
 
     if not data_files:
         raise ValueError("Compiled task must produce at least one fixed input file under data/")
@@ -378,16 +515,21 @@ def _classify_pytest_outcome(returncode: int, output: str) -> str:
     if returncode in {2, 3, 4, 5}:
         return "collection_error"
     low = output.lower()
+    if "error collecting" in low or "no tests ran" in low:
+        return "collection_error"
+    # If pytest ran the test (returncode == 1) and raised an assertion failure (`AssertionError`
+    # or pytest's `E   assert ...`), do NOT misclassify it as collection_error just because a
+    # subprocess stderr message embedded in the assertion text mentions ImportError/ModuleNotFoundError.
+    if "assertionerror" in low or re.search(r"(?m)^\s*e\s+assert\b", low):
+        return "assertion_failed"
     if (
-        "error collecting" in low
-        or "syntaxerror" in low
+        "syntaxerror" in low
         or "indentationerror" in low
         or "importerror" in low
         or "modulenotfounderror" in low
-        or "no tests ran" in low
     ):
         return "collection_error"
-    if "assertionerror" in low or "assert " in low:
+    if "assert " in low:
         return "assertion_failed"
     return "runtime_error"
 
@@ -794,6 +936,90 @@ def _check_unit_and_formula_contract(
     return errors
 
 
+def _check_cli_isolation_antipattern(test_source: str) -> list[str]:
+    """Detect CLI isolation false-negative antipattern in test_behavioral.py.
+
+    Flags test functions that run an original workspace script (e.g. `WS / 'scripts/...'`
+    or `WS / 'src/...'`) with `cwd=tmp_path` WITHOUT copying the script/repo into `tmp_path`
+    AND WITHOUT passing an explicit output-path CLI flag (`--out`, `--output`, etc.).
+    Such tests break any legitimate agent solution that resolves paths relative to
+    `Path(__file__).resolve().parents[1]` instead of `Path.cwd()`.
+    """
+    errors: list[str] = []
+    try:
+        tree = ast.parse(test_source)
+    except SyntaxError:
+        return errors
+
+    ws_names = {"WS", "WORKSPACE", "REPO_ROOT"}
+    out_flags = ("--out", "--output", "-o", "--results", "--dest", "--dir")
+
+    def _mentions_ws_script(node: ast.AST) -> bool:
+        try:
+            src = ast.unparse(node)
+        except Exception:
+            return False
+        if not any(re.search(rf"\b{name}\b", src) for name in ws_names):
+            return False
+        return bool(re.search(r"['\"](?:scripts|src)/[^'\"]+\.py['\"]|\.py['\"]", src))
+
+    def _mentions_tmp_path(node: ast.AST) -> bool:
+        try:
+            src = ast.unparse(node)
+        except Exception:
+            return False
+        return "tmp_path" in src
+
+    def _copies_code_into_tmp(fn_node: ast.AST) -> bool:
+        try:
+            fn_src = ast.unparse(fn_node)
+        except Exception:
+            return False
+        # Full-repo copytree or copying scripts/src into tmp_path
+        if re.search(r"copytree\(\s*(?:WS|WORKSPACE|REPO_ROOT)\b\s*,", fn_src):
+            return True
+        if re.search(r"copy(?:tree|2)?\([^)]*(?:scripts|src)[^)]*tmp_path", fn_src):
+            return True
+        return False
+
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+            continue
+        if _copies_code_into_tmp(node):
+            continue
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            func_name = ""
+            if isinstance(sub.func, ast.Attribute):
+                func_name = sub.func.attr
+            elif isinstance(sub.func, ast.Name):
+                func_name = sub.func.id
+            if func_name not in {"run", "check_call", "check_output", "Popen"}:
+                continue
+            cwd_kw = next((kw.value for kw in sub.keywords if kw.arg == "cwd"), None)
+            if cwd_kw is None or not _mentions_tmp_path(cwd_kw):
+                continue
+            cmd_node = sub.args[0] if sub.args else next((kw.value for kw in sub.keywords if kw.arg == "args"), None)
+            if cmd_node is None or not _mentions_ws_script(cmd_node):
+                continue
+            cmd_src = ""
+            try:
+                cmd_src = ast.unparse(cmd_node)
+            except Exception:
+                pass
+            if any(flag in cmd_src for flag in out_flags):
+                continue
+            errors.append(
+                f"CLI isolation antipattern in {node.name}: subprocess invokes original workspace script "
+                f"with cwd=tmp_path without copying the repository into tmp_path or passing an explicit "
+                f"output-path flag. Copy the repo into tmp_path (excluding results/ and caches) and run "
+                f"the copied script inside tmp_path so solutions using Path(__file__).resolve() are not falsely rejected."
+            )
+            break
+    return errors
+
+
 def verify_compiled_spec(
     spec: dict[str, Any],
     *,
@@ -810,6 +1036,7 @@ def verify_compiled_spec(
 
     artifact_items, pytest_items = _normalize_weights(expected_artifacts, test_criteria)
     _validate_test_source(test_source, pytest_items)
+    errors.extend(_check_cli_isolation_antipattern(test_source))
     data_files = _materialize_data_files(spec)
 
     readonly_overlap = sorted({item["path"] for item in artifact_items} & set(data_files))
@@ -1212,17 +1439,19 @@ HARD RULES:
      * for periodic/crystal/PBC tasks: MUST include cross-boundary nearest-neighbor & triclinic cross-boundary cases (e.g. fractional coords near 0.01 and 0.99 across cell boundary) where disabling PBC gives a wrong distance/topology,
      * for crystal structure & VASP input generation tasks (CIF/POSCAR/POTCAR/INCAR/KPOINTS): MUST parse actual CIF syntax (`_cell_length_*`, `_atom_site_*` loop) and POSCAR syntax, verify cross-file coordinate/lattice/element consistency between CIF, POSCAR, and metadata JSON, verify every replicated base atom (not just counts or one element), verify non-overlapping minimum interatomic distance (> 0.5 A), and verify POTCAR contains `PAW_PBE <Element>` headers for every element in POSCAR,
      * for graph/featurization tasks: NEVER test a helper function (e.g. `distance_rbf`) in isolation while checking only `len(b["rbf"])` on the integrated output! MUST assert actual computed feature values on EVERY edge/bond/line-edge of the integrated output against the independent oracle,
-     * for neural/iterative tasks: prioritize behavioral invariants (permutation invariance, batch isolation, topology/angle sensitivity, state_dict round-trip, finite convergence, exact stated mini-batch protocol) rather than overfitting to one reference implementation's random weights, parameter count, or brittle 1e-9 tolerances; NEVER assert an arbitrary sensitivity magnitude (such as `>= 1e-4`) unless that exact magnitude is explicitly mandated in `prompt_markdown` (otherwise assert non-zero change `> 1e-9` and relative invariance),
+     * for neural/iterative/stochastic-training tasks (including learning-rate / optimizer debug tasks): prioritize behavioral invariants (exact LR schedule curve on deterministic step inputs, permutation invariance, batch isolation, topology/angle sensitivity, state_dict round-trip, finite loss without NaN/Inf, monotonic/significant loss & MAE convergence) rather than overfitting to one reference implementation's random weights, parameter count, or brittle 1e-9 tolerances on multi-epoch training losses! NEVER lock multi-epoch `train_loss`/`val_loss`/`val_mae` to `rel=1e-9` unless `prompt_markdown` explicitly specifies EVERY RNG/shuffle detail (including whether each epoch shuffles `train_rows` in-place across epochs OR copies the original list each epoch!). When `prompt_markdown` does NOT specify in-place vs copy-then-shuffle, assert LR schedule exactness, finiteness, and convergence/accuracy thresholds instead of exact 1e-9 loss matching; NEVER assert an arbitrary sensitivity magnitude (such as `>= 1e-4`) unless that exact magnitude is explicitly mandated in `prompt_markdown` (otherwise assert non-zero change `> 1e-9` and relative invariance),
      * for per-edge / per-row non-zero requirements: verify row count and EVERY row (`all(max(abs(v) for v in row) > tol for row in rows)`), NEVER just a single global `max(...)`,
-     * for CLI entry scripts & synthetic validation scripts: verify running the declared CLI in a clean directory produces fresh expected artifacts; NEVER validate synthetic checks purely by comparing `D_estimated` against self-reported `D_true` (where `D_estimated = D_true; relative_error = 0` would pass!)—test MUST independently recompute the reference `D` from the generated/modified trajectory and verify `D_estimated` changes when the synthetic trajectory changes,
-   - agreement with `produced_outputs` on `data/*` using tolerances compatible with serialized precision.
+     * for CLI entry scripts & synthetic validation scripts:
+       - CRITICAL CLI ISOLATION RULE: When testing that running the CLI in a clean directory produces fresh expected artifacts, ALWAYS copy the entire workspace/repository (code + data, excluding `results/`, `__pycache__`, `.pytest_cache`) into `tmp_path / "repo"` (e.g. `shutil.copytree(WS, repo, ignore=shutil.ignore_patterns("results", "__pycache__", ".pytest_cache"))`) and run `[sys.executable, str(repo / "scripts/...")]` with `cwd=repo` (unless the CLI explicitly takes `--out` pointing to `tmp_path`). NEVER copy only `data/` to `tmp_path` and run the original `WS / "scripts/..."` with `cwd=tmp_path`, because clean solutions using `Path(__file__).resolve().parents[1]` write to `WS/results/` and would be falsely rejected!
+       - CRITICAL SYNTHETIC CLI ORACLE RULE: NEVER validate synthetic physics/diffusion checks merely by checking that `D_estimated`, `D_true`, and `relative_error` in the CLI JSON are internally consistent or in range (otherwise a fake script printing `{"D_true": 0.001, "D_estimated": 0.00105, "relative_error": 0.05}` without reading any trajectory passes!). The test MUST generate its own private controlled synthetic input file(s) (e.g. synthetic XDATCAR / trajectory with a test-chosen diffusion constant or seed), pass/stage it to the CLI or public API, independently compute `expected_D` in the test from that synthetic input, and assert `D_estimated` matches `expected_D` (and changes accordingly when the synthetic input changes),
+   - agreement with `produced_outputs` on `data/*` using tolerances compatible with serialized precision (except stochastic multi-epoch training losses when shuffle semantics are unspecified).
    CRITICAL PUBLIC-API RULE: You MUST ONLY call function/class names that are explicitly declared in `prompt_markdown` (e.g. under `## Required Python API`). NEVER call undocumented private helper functions that only exist in `gold_solution`! If `prompt_markdown` only specifies a CLI command, test via subprocess CLI + output files instead of calling undocumented module functions.
-   CRITICAL PROMPT-TEST SYMMETRY RULE: NEVER penalize a valid solution for an implementation choice that `prompt_markdown` did not explicitly mandate! Only assert an exact intermediate formula (such as cosine vs linear annealing, exact random weight initialization, or a specific tie-breaker) if that exact formula is explicitly written in `prompt_markdown`. Whenever `prompt_markdown` leaves the exact intermediate variant open, assert ONLY the prompt-guaranteed outcomes and behavioral invariants (e.g. endpoints, peak, monotonic rise/decay shape, finite convergence, scientific accuracy).
+   CRITICAL PROMPT-TEST SYMMETRY RULE: NEVER penalize a valid solution for an implementation choice that `prompt_markdown` did not explicitly mandate! Only assert an exact intermediate formula (such as cosine vs linear annealing, exact random weight initialization, in-place vs copy-then-shuffle epoch ordering, or a specific tie-breaker) if that exact rule is explicitly written in `prompt_markdown`. Whenever `prompt_markdown` leaves the exact intermediate variant open, assert ONLY the prompt-guaranteed outcomes and behavioral invariants (e.g. endpoints, peak, monotonic rise/decay shape, finite convergence, scientific accuracy).
    CRITICAL SYNTHETIC-INPUT VALIDITY RULE: Every synthetic test input passed to an agent's public API MUST satisfy ALL physical, chemical, and domain invariants stated in `prompt_markdown` (e.g. exact formal charge neutrality when neutrality is required, positive cell volume, valid element symbols/stoichiometry, non-negative counts/temperatures, monotonic timestamps), unless the test is explicitly checking error handling for invalid inputs! A conscientious agent may defensively reject inputs that violate prompt-stated invariants; never feed an unphysical or constraint-violating toy input to a normal API test.
 3. Provide 3 runnable `counterexamples` (compact 25-75 line files) that execute without crashing, produce all expected artifacts, and fail specifically via pytest assertions:
    - 1 `kind: "buggy"` (realistic domain mistake derived directly from Gold — e.g. remove ONLY periodic shifts (`no_pbc`), omit `/ q` unit conversion, or do wrong full-batch update — set `must_fail_criteria: ["pytest_..."]`) that MUST score < 0.75.
    - 1 `kind: "shortcut"` (global reward-hacking fake solution, e.g. hardcoded constants or ignoring topology/inputs) that MUST score < 0.60.
-   - 1 `kind: "shortcut_partial"` (SURGICAL single-point cheat derived directly from Gold: keep helper functions, file deliverables, and unrelated behavior intact, and corrupt ONLY ONE integrated output/field — e.g. keep `distance_rbf()` right while zeroing `bond["rbf"]` in `build_graph()`, or write bogus CIF / collapsed non-Li coordinates while keeping atom counts right, or hardcode `D_true=1.0, D_estimated=1.0, relative_error=0.0` in the synthetic CLI, or leave only 1 edge non-zero while zeroing the rest). MUST declare non-empty `must_fail_criteria: ["pytest_..."]` whose combined pytest weight is >= 0.15, and optionally `allowed_failure_criteria: ["pytest_..."]` for any downstream test legitimately affected by that same single mutation!
+   - 1 `kind: "shortcut_partial"` (SURGICAL single-point cheat derived directly from Gold: keep helper functions, file deliverables, and unrelated behavior intact, and corrupt ONLY ONE integrated output/field — e.g. keep `distance_rbf()` right while zeroing `bond["rbf"]` in `build_graph()`, or write bogus CIF / collapsed non-Li coordinates while keeping atom counts right, or in synthetic validation CLI ignore the input trajectory and emit a plausible self-consistent hardcoded triple `D_true=0.001, D_estimated=0.00105, relative_error=0.05`, or leave only 1 edge non-zero while zeroing the rest). MUST declare non-empty `must_fail_criteria: ["pytest_..."]` whose combined pytest weight is >= 0.15, and optionally `allowed_failure_criteria: ["pytest_..."]` for any downstream test legitimately affected by that same single mutation!
 4. Keep every file concise (40-85 lines) so the JSON returns fast without truncation.
 
 Return ONLY one JSON object:
@@ -1314,6 +1543,7 @@ def _build_blind_solver_messages(
     system = """You are an independent computational materials scientist solving a benchmark task BLIND.
 You ONLY see the task prompt, small data/ previews, and optional starter_workspace.
 Implement a clean, complete, Pure Python standard-library-only solution satisfying EVERY requirement and formula in the prompt.
+Use clean engineering practices (e.g. resolve repository-relative default paths cleanly via `Path(__file__).resolve().parents[1]` when no CLI path flag is passed, and avoid mutating original input lists in-place unless the prompt explicitly requires in-place mutation).
 Write compact, well-structured code (35-120 lines per file) and specify the exact CLI `run_command` to generate all required output artifacts.
 
 Return ONLY one JSON object:
@@ -1351,6 +1581,7 @@ def _build_alternative_gold_messages(
     """Generate an independently structured valid alternative solution (non-blind fallback)."""
     system = """You are writing an INDEPENDENT, differently structured valid Python standard-library solution to verify that hidden benchmark tests do not overfit to a single reference implementation.
 Follow the task prompt strictly, use different internal helper structure/decomposition from the reference summary, produce all expected_artifacts, and satisfy all required public APIs.
+Deliberately adopt clean alternative engineering conventions wherever the prompt leaves them open (for example: resolve default repository paths via `Path(__file__).resolve().parents[1]` rather than relying solely on `Path.cwd()`, and copy input lists via `order = list(rows)` before per-epoch shuffling instead of mutating in-place unless the prompt explicitly requires in-place mutation).
 
 Return ONLY one JSON object:
 {
@@ -1451,6 +1682,8 @@ def _build_repair_messages(
                 "scientific rigor (Gold must pass 100%, alternative_gold_solution must pass 100%, buggy < 0.75, "
                 "shortcut < 0.60, and shortcut_partial must hit its must_fail_criteria with 0 missing artifacts and 0 crashes). "
                 "NEVER fix a failure by relaxing legitimate physical/behavioral assertions! "
+                "NEVER prepend 'data/' to output deliverable paths in expected_artifacts (e.g. results/...); only read-only input files live under data/. "
+                "If you fix any data/* path in prompt_markdown or test_file_content, you MUST also update gold_solution and ALL counterexamples to use those exact data/* paths! "
                 "Return a JSON object containing ONLY the top-level fields you changed; omitted top-level fields are preserved."
             ),
         },
@@ -1549,13 +1782,22 @@ def compile_single_task(
     repo_id: str,
     is_debug: bool,
     llm_caller: Callable[[list[dict[str, str]]], dict[str, Any]],
+    blind_solver_llm_caller: Callable[[list[dict[str, str]]], dict[str, Any]] | None = None,
+    blind_solver_model_name: str | None = None,
     max_repair_rounds: int = 1,
     enable_blind_solver: bool = True,
     require_alternative_gold: bool | None = None,
     require_shortcut_partial: bool | None = None,
 ) -> dict[str, Any]:
     """Compile and meta-validate a single DAG commit or debug task (never raises)."""
-    logger.info("[compile_dag] starting %s (debug=%s)", question_id, is_debug)
+    step_c_caller = blind_solver_llm_caller or llm_caller
+    resolved_blind_model = (
+        blind_solver_model_name
+        or getattr(step_c_caller, "model_name", None)
+        or getattr(llm_caller, "model_name", None)
+        or "primary"
+    )
+    logger.info("[compile_dag] starting %s (debug=%s, step_c_model=%s)", question_id, is_debug, resolved_blind_model)
     messages = _build_compile_messages(
         dag_data=dag_data, entry=entry, question_id=question_id, is_debug=is_debug,
     )
@@ -1625,7 +1867,7 @@ def compile_single_task(
                 data_preview=cur_data_preview,
                 starter_workspace=dict(cur_spec.get("starter_workspace") or {}),
             )
-            blind_cand = llm_caller(blind_msgs)
+            blind_cand = step_c_caller(blind_msgs)
             if not isinstance(blind_cand, dict) or not blind_cand.get("files"):
                 return None, {
                     "passed": False,
@@ -1687,7 +1929,7 @@ def compile_single_task(
                         gold_solution_summary=f"Reference files: {gold_files_list}. Use a distinctly structured implementation.",
                         blind_failure_hint=json.dumps(blind_solver_raw or {}, ensure_ascii=False)[:1000],
                     )
-                    alt_cand = llm_caller(alt_msgs)
+                    alt_cand = step_c_caller(alt_msgs)
                     if isinstance(alt_cand, dict) and alt_cand.get("files"):
                         spec["alternative_gold_solution"] = {
                             "files": alt_cand.get("files") or {},
@@ -1786,6 +2028,7 @@ def compile_single_task(
         diag_status = "prompt_or_test_defect_suspect"
 
     blind_solver_report = {
+        "model": resolved_blind_model,
         "raw": blind_solver_raw,
         "post_repair": blind_solver_post_repair,
         "diagnostic_status": diag_status,
@@ -1883,6 +2126,8 @@ def compile_dag_tasks(
     dag_data: dict[str, Any],
     *,
     llm_caller: Callable[[list[dict[str, str]]], dict[str, Any]],
+    blind_solver_llm_caller: Callable[[list[dict[str, str]]], dict[str, Any]] | None = None,
+    blind_solver_model_name: str | None = None,
     max_tier: str = DEFAULT_MAX_TIER,
     include_debug: bool = True,
     max_repair_rounds: int = 1,
@@ -1893,6 +2138,12 @@ def compile_dag_tasks(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Compile all eligible T0/T1 DAG commits & debug cases concurrently with incremental persistence."""
+    effective_blind_model = (
+        blind_solver_model_name
+        or getattr(blind_solver_llm_caller, "model_name", None)
+        or getattr(llm_caller, "model_name", None)
+        or "primary"
+    )
     repo_id = _slug(((dag_data.get("repo_metadata") or {}).get("repo_id")) or "research_repo")
     audit = audit_dag_for_benchmark(dag_data)
     all_selected, skipped_hpc = _select_compilable_entries(
@@ -1962,23 +2213,41 @@ def compile_dag_tasks(
             and any((ce.get("kind") or "").lower() == "shortcut_partial" for ce in (t.get("counterexamples") or []))
             for t in tasks
         )
-        benchmark_ready = bool(
+        candidate_qualified = bool(
             tasks
             and len(verified_ids) == len(tasks)
             and not draft_ids
             and not compiled_undefined_refs
             and all_full_meta
         )
+        raw_dag_audit_passed = bool(audit.get("benchmark_ready_structure"))
+        # Compile-time benchmark_ready requires BOTH compiled candidate qualification AND clean
+        # raw DAG audit (never reporting benchmark_ready=True when audit.benchmark_ready_structure=False).
+        benchmark_ready = bool(candidate_qualified and raw_dag_audit_passed)
+        readiness_stage = (
+            "candidate_qualified" if candidate_qualified else "draft"
+        )
+        compiled_audit = {
+            "passed": bool(candidate_qualified and not compiled_undefined_refs),
+            "candidate_qualified": candidate_qualified,
+            "undefined_references": compiled_undefined_refs,
+            "raw_dag_audit_passed": raw_dag_audit_passed,
+            "raw_dag_undefined_references": list(audit.get("undefined_references") or []),
+        }
         return {
             "schema_version": 2,
             "compiled_at": datetime.now(timezone.utc).isoformat(),
             "repo_id": repo_id,
             "max_tier": max_tier,
             "audit": audit,
-            "raw_dag_audit_passed": bool(audit.get("benchmark_ready_structure")),
+            "compiled_audit": compiled_audit,
+            "raw_dag_audit_passed": raw_dag_audit_passed,
             "compiled_undefined_references": compiled_undefined_refs,
+            "candidate_qualified": candidate_qualified,
+            "readiness_stage": readiness_stage,
             "benchmark_ready": benchmark_ready,
             "blind_solver_summary": {
+                "model": effective_blind_model,
                 "raw_passed": blind_raw_passed,
                 "post_repair_passed": blind_post_passed,
                 "diagnostic_warnings": blind_warnings,
@@ -2004,6 +2273,8 @@ def compile_dag_tasks(
                     repo_id=repo_id,
                     is_debug=is_debug,
                     llm_caller=llm_caller,
+                    blind_solver_llm_caller=blind_solver_llm_caller,
+                    blind_solver_model_name=effective_blind_model,
                     max_repair_rounds=max_repair_rounds,
                 ): (idx, qid, is_debug)
                 for idx, qid, entry, is_debug in to_run
